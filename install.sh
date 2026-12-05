@@ -66,8 +66,8 @@ cat > "${PLUGIN_DIR}/plugin.json" <<'EOF'
 {
   "name": "ag-lan",
   "displayName": "LAN Remote",
-  "version": "1.0.0",
-  "description": "极简纯局域网网关：在手机浏览器秒开官方 Antigravity 界面，可选实时同步本地 codex-theme 汉化词典。关闭插件即停止后台服务。",
+  "version": "1.1.0",
+  "description": "极简纯局域网网关：在手机浏览器秒开官方 Antigravity 界面，自动兼容本地 usage-monitor 与 codex-theme 宿主汉化。关闭插件即停止后台服务。",
   "logo": "assets/logo.svg"
 }
 EOF
@@ -89,7 +89,7 @@ cat > "${PLUGIN_DIR}/sidecars/gateway/sidecar.json" <<EOF
   "args": [],
   "restart_policy": "always",
   "display_name": "LAN Remote 局域网网关",
-  "description": "在局域网 :${PORT} 暴露官方 Antigravity Web 界面并可选挂载本地 codex-theme 汉化；默认家庭私网免密，也支持一次配对长期记住。",
+  "description": "在局域网 :${PORT} 暴露官方 Antigravity Web 界面并自动兼容 usage-monitor / codex-theme 宿主汉化；默认家庭私网免密，也支持一次配对长期记住。",
   "env": {
     "AG_LAN_PORT": "${PORT}"
   }

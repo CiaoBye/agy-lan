@@ -169,8 +169,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) serveIndex(w http.ResponseWriter, r *http.Request, u *Upstream) {
-	codexTag := p.codex.ETagShort()
-	wantKey := fmt.Sprintf("%d|%s|%s", u.Port, u.CSRFToken, codexTag)
+	cb := p.codex.Bundle()
+	codexTag := strings.Trim(strings.TrimPrefix(cb.etag, "W/"), `"`)
+	wantKey := fmt.Sprintf("%d|%s|%s|%s", u.Port, u.CSRFToken, codexTag, cb.locale)
 
 	p.cacheMu.RLock()
 	if p.indexKey == wantKey && len(p.indexHTML) > 0 {
@@ -202,7 +203,7 @@ func (p *Proxy) serveIndex(w http.ResponseWriter, r *http.Request, u *Upstream) 
 		return
 	}
 
-	htmlBytes := transformOfficialHTML(string(body), u.CSRFToken, codexTag)
+	htmlBytes := transformOfficialHTML(string(body), u.CSRFToken, codexTag, cb.locale)
 	p.cacheMu.Lock()
 	p.indexKey = wantKey
 	p.indexHTML = htmlBytes
@@ -229,11 +230,13 @@ func (p *Proxy) writeIndexResponse(w http.ResponseWriter, r *http.Request, csrfT
 	}
 }
 
-func transformOfficialHTML(htmlStr, csrfToken, codexTag string) []byte {
+func transformOfficialHTML(htmlStr, csrfToken, codexTag, htmlLang string) []byte {
 	if csrfToken != "" {
 		htmlStr = reAppCSRF.ReplaceAllString(htmlStr, fmt.Sprintf(`"csrfToken":%q`, csrfToken))
 	}
-	htmlStr = strings.Replace(htmlStr, `<html lang="en">`, `<html lang="zh-CN">`, 1)
+	if strings.TrimSpace(htmlLang) != "" {
+		htmlStr = strings.Replace(htmlStr, `<html lang="en">`, fmt.Sprintf(`<html lang=%q>`, htmlLang), 1)
+	}
 	htmlStr = rePreconnect.ReplaceAllString(htmlStr, "")
 
 	inject := fmt.Sprintf(`    <meta name="apple-mobile-web-app-capable" content="yes" />

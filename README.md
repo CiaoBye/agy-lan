@@ -20,9 +20,10 @@
   - 支持两种访问模式，随时热切换：
     - **家庭私网免密模式**（默认，`trust`）：同局域网打开即用，最省心。
     - **严格配对模式**（`pair`）：适合公司/共享 Wi-Fi，通过 6 位一次性配对码（5 分钟有效、输错 5 次自动作废）完成配对，单次验证记住 90 天，并支持随时查看/踢出已配对设备。
-- **可选 `codex-theme` 实时汉化联动**：
-  - 若电脑本机安装了 `antigravity-codex-theme`（位于 `~/.gemini/antigravity/codex-theme`），手机端会自动加载汉化词典及覆盖项，且修改文件后自动热重载。
-  - **未安装 `codex-theme` 也能直接使用**，自动降级为原版界面，零依赖不报错。
+- **自动兼容两套主流宿主汉化（可选、实时热重载）**：
+  - **Usage & Speed Monitor（`usage-monitor`）**：自动读取该插件已启用的宿主多语言配置（`state.json` 与 `packs/<locale>.json`，支持简体中文及其他语言包、`light`/`deep` 双档位、精确词条与动态模板），手机端完整复刻无损 DOM 翻译并跳过聊天正文与代码块；在用量监控面板里切换语言、深浅档或更新语言包后刷新手机页面即可实时同步。
+  - **`antigravity-codex-theme`**：若本机安装了 `codex-theme` 且未开启 `usage-monitor` 宿主翻译，自动加载其词典及自定义覆盖并随文件变动热更新。
+  - **两套都没装也能直接用**：自动降级为官方原版界面，零依赖不报错。
 
 ---
 
@@ -118,6 +119,8 @@ ag-lan pair
 | `AG_LAN_PORT` | `58900` | 局域网监听端口（同时影响 CLI 访问端口） |
 | `AG_LAN_TRUST_LAN` | `true` | 首次启动时的默认私网免密开关（被 `ag-lan mode` 持久化后以持久化状态为准） |
 | `AG_LAN_DATA_DIR` | `~/.config/ag-lan` | 配对设备哈希与访问模式状态保存目录 |
+| `AG_LAN_I18N_SOURCE` | `auto` | 宿主汉化来源：`auto`（优先已开启的 `usage-monitor`，否则回退 `codex-theme`）、`usage-monitor`、`codex-theme`、`off` |
+| `AG_LAN_USAGE_MONITOR_DIR` | 自动探测 `~/.gemini/antigravity/sidecar_data/usage-monitor/...` | 自定义 `usage-monitor` 数据或 `host-i18n` 目录 |
 | `AG_LAN_CODEX_DIR` | `~/.gemini/antigravity/codex-theme` | 可选 `codex-theme` 目录路径 |
 | `AG_LAN_DAEMON_DIR` | 自动探测 `~/.gemini/antigravity/daemon` 等 | 自定义 Antigravity daemon 发现目录 |
 
@@ -136,8 +139,8 @@ ag-lan pair
   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
   ```
 
-**Q：我没有安装 `codex-theme` 汉化，可以使用吗？**
-- 完全可以。`ag-lan` 检测到本地没有 `codex-theme` 时会自动跳过汉化脚本，直接提供原版 Antigravity 界面。
+**Q：我没有安装 `usage-monitor` 或 `codex-theme` 汉化，可以使用吗？**
+- 完全可以。`ag-lan` 检测到本地未启用任何宿主汉化时会自动提供官方原版界面。如果你装了 **Usage & Speed Monitor**，只需在它的设置里开启「宿主界面中文（浅度或深度）」，手机端刷新页面就会自动同步中文（可运行 `ag-lan status` 查看 `i18n_source` 确认）。
 
 ---
 

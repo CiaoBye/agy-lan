@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 func defaultPort() int {
 	if raw := strings.TrimSpace(os.Getenv("AG_LAN_PORT")); raw != "" {
@@ -103,11 +103,13 @@ func main() {
 	port := flag.Int("port", defaultPort(), "LAN HTTP/WebSocket listen port")
 	trustLAN := flag.Bool("trust-lan", true, "Allow passwordless access from private LAN (can toggle via 'ag-lan mode')")
 	codexDir := flag.String("codex-dir", defaultCodexDir(), "Path to antigravity-codex-theme directory")
+	usageMonitorDir := flag.String("usage-monitor-dir", "", "Path to usage-monitor data or host-i18n directory (auto-detected if empty)")
+	i18nSource := flag.String("i18n-source", defaultI18nSource(), "Host i18n source: auto, usage-monitor, codex-theme, or off")
 	dataDir := flag.String("data-dir", defaultDataDir(), "Data directory for pairing state")
 	flag.Parse()
 
 	auth := NewLANAuth(*dataDir, *trustLAN)
-	codex := NewCodexI18n(*codexDir)
+	codex := NewI18nProvider(*codexDir, *usageMonitorDir, *i18nSource)
 
 	var proxy *Proxy
 	disc := NewDiscoverer(func(u *Upstream) {
@@ -126,6 +128,7 @@ func main() {
 	})
 	mux.HandleFunc("GET /__ag_lan/login", auth.HandleLoginPage)
 	mux.HandleFunc("POST /__ag_lan/pair", auth.HandlePair)
+	mux.HandleFunc("GET /__ag_lan/i18n.js", codex.ServeJS)
 	mux.HandleFunc("GET /__ag_lan/codex-i18n.js", codex.ServeJS)
 	mux.HandleFunc("/__ag_lan/worker-proxy/", codex.ServeWorkerProxy)
 	mux.HandleFunc("/__ag_lan/worker-proxy", codex.ServeWorkerProxy)
@@ -142,7 +145,11 @@ func main() {
 			"paired_count":  auth.PairedCount(),
 			"connected":     u != nil,
 			"upstream":      u,
+			"i18n_source":   cb.source,
+			"i18n_locale":   cb.locale,
+			"i18n_depth":    cb.depth,
 			"i18n_entries":  cb.dictCount,
+			"i18n_patterns": cb.patternCount,
 			"custom_js":     cb.hasCustomJS,
 			"codex_etag":    cb.etag,
 			"worker_origin": cb.workerOrigin != "",
@@ -216,8 +223,8 @@ func main() {
 
 	lanIP := detectLANIPv4()
 	cb := codex.Bundle()
-	log.Printf("[ag-lan] v%s listening on http://%s:%d (trust_lan=%v, codex_i18n=%d entries, custom_js=%v)",
-		version, lanIP, *port, auth.TrustLAN(), cb.dictCount, cb.hasCustomJS)
+	log.Printf("[ag-lan] v%s listening on http://%s:%d (trust_lan=%v, i18n=%s locale=%s exact=%d patterns=%d, custom_js=%v)",
+		version, lanIP, *port, auth.TrustLAN(), cb.source, cb.locale, cb.dictCount, cb.patternCount, cb.hasCustomJS)
 
 	stopCh := make(chan os.Signal, 1)
 	signal.Notify(stopCh, os.Interrupt, syscall.SIGTERM)

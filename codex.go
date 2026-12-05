@@ -24,24 +24,31 @@ var (
 	reWorkersURL   = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.[a-zA-Z0-9.-]*workers\.dev`)
 )
 
-type codexBundle struct {
+type i18nBundle struct {
 	stamp        string
 	etag         string
 	rawBytes     []byte
 	gzipBytes    []byte
+	source       string
+	locale       string
+	depth        string
 	dictCount    int
+	patternCount int
 	hasCustomJS  bool
 	workerOrigin string
 }
 
-// CodexI18n dynamically assembles the user's local antigravity-codex-theme
-// i18n engine + dictionary (+ optional user/custom.js) and hot-reloads on file change.
+// CodexI18n dynamically assembles the user's local Antigravity host i18n runtime
+// from either usage-monitor (host-i18n packs) or antigravity-codex-theme,
+// hot-reloading automatically whenever local config or dictionary files change.
 type CodexI18n struct {
-	dir        string
-	httpClient *http.Client
+	dir              string
+	usageMonitorDirs []string
+	sourcePref       string
+	httpClient       *http.Client
 
 	mu     sync.RWMutex
-	cached *codexBundle
+	cached *i18nBundle
 }
 
 func defaultCodexDir() string {
@@ -52,20 +59,55 @@ func defaultCodexDir() string {
 	return filepath.Join(home, ".gemini", "antigravity", "codex-theme")
 }
 
+func defaultI18nSource() string {
+	return normalizeI18nSource(os.Getenv("AG_LAN_I18N_SOURCE"))
+}
+
+func normalizeI18nSource(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "usage-monitor", "usage_monitor", "usagemonitor", "monitor", "um":
+		return "usage-monitor"
+	case "codex-theme", "codex_theme", "codex":
+		return "codex-theme"
+	case "off", "none", "disabled":
+		return "off"
+	default:
+		return "auto"
+	}
+}
+
+// NewCodexI18n constructs a codex-theme-only provider (kept for isolated unit tests).
 func NewCodexI18n(dir string) *CodexI18n {
 	if strings.TrimSpace(dir) == "" {
 		dir = defaultCodexDir()
 	}
 	return &CodexI18n{
-		dir: dir,
+		dir:        dir,
+		sourcePref: "codex-theme",
 		httpClient: &http.Client{
 			Timeout: 15 * time.Second,
 		},
 	}
 }
 
-func (c *CodexI18n) watchedPaths() []string {
+// NewI18nProvider constructs a unified provider supporting both usage-monitor host-i18n and codex-theme.
+func NewI18nProvider(codexDir, usageMonitorDir, sourcePref string) *CodexI18n {
+	if strings.TrimSpace(codexDir) == "" {
+		codexDir = defaultCodexDir()
+	}
+	return &CodexI18n{
+		dir:              codexDir,
+		usageMonitorDirs: resolveUsageMonitorHostI18nDirs(usageMonitorDir),
+		sourcePref:       normalizeI18nSource(sourcePref),
+		httpClient: &http.Client{
+			Timeout: 15 * time.Second,
+		},
+	}
+}
+
+func (c *CodexI18n) watchedCodexPaths() []string {
 	return []string{
+		filepath.Join(c.dir, "user", "config.json"),
 		filepath.Join(c.dir, "core", "i18n.json"),
 		filepath.Join(c.dir, "user", "i18n.override.json"),
 		filepath.Join(c.dir, "core", "runtime", "00-head.js"),
@@ -75,20 +117,46 @@ func (c *CodexI18n) watchedPaths() []string {
 	}
 }
 
+func appendFileStamp(b *strings.Builder, path string) {
+	info, err := os.Stat(path)
+	if err != nil {
+		b.WriteString("0:0|")
+		return
+	}
+	fmt.Fprintf(b, "%d:%d|", info.ModTime().UnixNano(), info.Size())
+}
+
 func (c *CodexI18n) computeStamp() string {
 	var b strings.Builder
-	for _, p := range c.watchedPaths() {
-		info, err := os.Stat(p)
-		if err != nil {
-			b.WriteString("0:0|")
-			continue
+	b.WriteString(c.sourcePref)
+	b.WriteByte('|')
+
+	if c.sourcePref == "auto" || c.sourcePref == "usage-monitor" {
+		for _, dir := range c.usageMonitorDirs {
+			sp := filepath.Join(dir, "state.json")
+			appendFileStamp(&b, sp)
 		}
-		fmt.Fprintf(&b, "%d:%d|", info.ModTime().UnixNano(), info.Size())
+		if _, sp, pp, st, ok := findActiveUsageMonitorHostI18n(c.usageMonitorDirs); ok {
+			b.WriteString("um:")
+			b.WriteString(st.Locale)
+			b.WriteByte(':')
+			b.WriteString(st.Depth)
+			b.WriteByte(':')
+			appendFileStamp(&b, sp)
+			appendFileStamp(&b, pp)
+		}
+	}
+
+	if c.sourcePref == "auto" || c.sourcePref == "codex-theme" {
+		b.WriteString("cx:")
+		for _, p := range c.watchedCodexPaths() {
+			appendFileStamp(&b, p)
+		}
 	}
 	return b.String()
 }
 
-func (c *CodexI18n) Bundle() *codexBundle {
+func (c *CodexI18n) Bundle() *i18nBundle {
 	stamp := c.computeStamp()
 	c.mu.RLock()
 	if c.cached != nil && c.cached.stamp == stamp {
@@ -115,13 +183,67 @@ func hasExecutableJS(src string) bool {
 	return strings.TrimSpace(cleaned) != ""
 }
 
-func (c *CodexI18n) build(stamp string) *codexBundle {
+func (c *CodexI18n) codexI18nEnabled() bool {
+	raw, err := os.ReadFile(filepath.Join(c.dir, "user", "config.json"))
+	if err != nil {
+		return true
+	}
+	var cfg struct {
+		Enabled *bool           `json:"enabled"`
+		Modules map[string]bool `json:"modules"`
+	}
+	if err := json.Unmarshal(stripBOM(raw), &cfg); err != nil {
+		return true
+	}
+	if cfg.Enabled != nil && !*cfg.Enabled {
+		return false
+	}
+	if cfg.Modules != nil {
+		if enabled, exists := cfg.Modules["i18n"]; exists && !enabled {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *CodexI18n) build(stamp string) *i18nBundle {
+	switch c.sourcePref {
+	case "off":
+		return makeI18nBundle(stamp, []byte("/* ag-lan: i18n disabled */\n"), "none", "", "", 0, 0, false, "")
+	case "usage-monitor":
+		if _, _, pp, st, ok := findActiveUsageMonitorHostI18n(c.usageMonitorDirs); ok {
+			if b, ok := buildUsageMonitorBundle(stamp, pp, st); ok {
+				return b
+			}
+		}
+		return makeI18nBundle(stamp, []byte("/* ag-lan: usage-monitor host-i18n not active */\n"), "none", "", "", 0, 0, false, "")
+	case "codex-theme":
+		if b, ok := c.buildCodexBundle(stamp); ok {
+			return b
+		}
+		return makeI18nBundle(stamp, []byte("/* ag-lan: codex-theme runtime not found */\n"), "none", "", "", 0, 0, false, "")
+	default: // "auto"
+		if _, _, pp, st, ok := findActiveUsageMonitorHostI18n(c.usageMonitorDirs); ok {
+			if b, ok := buildUsageMonitorBundle(stamp, pp, st); ok {
+				return b
+			}
+		}
+		if b, ok := c.buildCodexBundle(stamp); ok {
+			return b
+		}
+		return makeI18nBundle(stamp, []byte("/* ag-lan: no active i18n provider */\n"), "none", "", "", 0, 0, false, "")
+	}
+}
+
+func (c *CodexI18n) buildCodexBundle(stamp string) (*i18nBundle, bool) {
+	if !c.codexI18nEnabled() {
+		return nil, false
+	}
 	headBytes, err1 := os.ReadFile(filepath.Join(c.dir, "core", "runtime", "00-head.js"))
 	engineBytes, err2 := os.ReadFile(filepath.Join(c.dir, "core", "runtime", "60-i18n-engine.js"))
 	tailBytes, err3 := os.ReadFile(filepath.Join(c.dir, "core", "runtime", "90-tail.js"))
 	if err1 != nil || err2 != nil || err3 != nil {
-		raw := []byte("/* ag-lan: codex-theme runtime not found */\n")
-		return makeCodexBundle(stamp, raw, 0, false, "")
+		return nil, false
 	}
 
 	mergedDict := make(map[string]string, 2200)
@@ -210,22 +332,26 @@ func (c *CodexI18n) build(stamp string) *codexBundle {
 		combined.WriteString(tailStr)
 	}
 
-	return makeCodexBundle(stamp, combined.Bytes(), len(mergedDict), hasCustom, workerOrigin)
+	return makeI18nBundle(stamp, combined.Bytes(), "codex-theme", "zh-CN", "", len(mergedDict), 0, hasCustom, workerOrigin), true
 }
 
-func makeCodexBundle(stamp string, raw []byte, dictCount int, hasCustom bool, workerOrigin string) *codexBundle {
+func makeI18nBundle(stamp string, raw []byte, source, locale, depth string, dictCount, patternCount int, hasCustom bool, workerOrigin string) *i18nBundle {
 	sum := sha256.Sum256(raw)
 	tag := hex.EncodeToString(sum[:8])
 	var gz bytes.Buffer
 	gw, _ := gzip.NewWriterLevel(&gz, gzip.BestSpeed)
 	_, _ = gw.Write(raw)
 	_ = gw.Close()
-	return &codexBundle{
+	return &i18nBundle{
 		stamp:        stamp,
 		etag:         fmt.Sprintf(`W/"%s"`, tag),
 		rawBytes:     raw,
 		gzipBytes:    gz.Bytes(),
+		source:       source,
+		locale:       locale,
+		depth:        depth,
 		dictCount:    dictCount,
+		patternCount: patternCount,
 		hasCustomJS:  hasCustom,
 		workerOrigin: workerOrigin,
 	}

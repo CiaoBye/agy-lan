@@ -212,7 +212,7 @@ func TestCodexI18nHotReloadAndGzip(t *testing.T) {
 
 func TestTransformOfficialHTML(t *testing.T) {
 	raw := `<!DOCTYPE html><html lang="en"><head><link rel="preconnect" href="https://fonts.googleapis.com" crossorigin><script>window.__APP_CONFIG__={"csrfToken":"old"};</script></head><body></body></html>`
-	out := string(transformOfficialHTML(raw, "new-tok", "abc123"))
+	out := string(transformOfficialHTML(raw, "new-tok", "abc123", "zh-CN"))
 	if strings.Contains(out, "fonts.googleapis.com\" crossorigin") {
 		t.Fatal("preconnect link should be stripped")
 	}
@@ -224,5 +224,97 @@ func TestTransformOfficialHTML(t *testing.T) {
 	}
 	if !strings.Contains(out, `<html lang="zh-CN">`) {
 		t.Fatal("html lang not updated")
+	}
+
+	// Empty htmlLang keeps original lang="en"
+	outEn := string(transformOfficialHTML(raw, "new-tok", "abc123", ""))
+	if !strings.Contains(outEn, `<html lang="en">`) {
+		t.Fatal("html lang should stay en when no i18n locale is active")
+	}
+}
+
+func TestUsageMonitorHostI18nAutoAndHotReload(t *testing.T) {
+	umDir := t.TempDir()
+	codexDir := t.TempDir()
+
+	mustWrite := func(base, rel, content string) {
+		full := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Prepare codex-theme fallback
+	mustWrite(codexDir, "core/i18n.json", `{"General":"Codex常规"}`)
+	mustWrite(codexDir, "core/runtime/00-head.js", "((boot)=>{")
+	mustWrite(codexDir, "core/runtime/60-i18n-engine.js", "window.__dict=boot.i18nDict;")
+	mustWrite(codexDir, "core/runtime/90-tail.js", "})(__AG_BOOT_PAYLOAD__);")
+
+	// Prepare usage-monitor host-i18n pack (initially locale="off")
+	mustWrite(umDir, "host-i18n/state.json", `{"schemaVersion":1,"locale":"off","depth":"light"}`)
+	mustWrite(umDir, "host-i18n/packs/zh-CN.json", `{
+		"schemaVersion": 1,
+		"locale": "zh-CN",
+		"version": "1.0.0",
+		"base": {
+			"exact": {"Settings": "设置"},
+			"patterns": [{"source": "^(\\d+) files changed$", "flags": "", "replace": "已更改 $1 个文件", "hint": "files changed"}]
+		},
+		"modes": {
+			"light": {"exact": {"Run": "运行"}, "patterns": []},
+			"deep": {"exact": {"Run": "立即运行", "Debug": "调试"}, "patterns": [{"source": "^Step (\\d+)$", "flags": "", "replace": "第 $1 步"}]}
+		}
+	}`)
+
+	p := NewI18nProvider(codexDir, umDir, "auto")
+
+	// 1. usage-monitor is "off" -> auto falls back to codex-theme
+	b1 := p.Bundle()
+	if b1.source != "codex-theme" || b1.dictCount != 1 {
+		t.Fatalf("expected fallback to codex-theme when usage-monitor is off, got source=%s count=%d", b1.source, b1.dictCount)
+	}
+
+	// 2. Enable usage-monitor zh-CN (light) -> hot-reloads to usage-monitor
+	time.Sleep(10 * time.Millisecond)
+	mustWrite(umDir, "host-i18n/state.json", `{"schemaVersion":1,"locale":"zh-CN","depth":"light"}`)
+	b2 := p.Bundle()
+	if b2.source != "usage-monitor" || b2.locale != "zh-CN" || b2.depth != "light" || b2.dictCount != 2 || b2.patternCount != 1 {
+		t.Fatalf("expected usage-monitor light bundle, got source=%s locale=%s depth=%s exact=%d pat=%d",
+			b2.source, b2.locale, b2.depth, b2.dictCount, b2.patternCount)
+	}
+	if !strings.Contains(string(b2.rawBytes), `"Run":"运行"`) {
+		t.Fatalf("light translation missing in usage-monitor bundle")
+	}
+
+	// 3. Switch depth to deep -> hot-reloads with deep exact + pattern
+	time.Sleep(10 * time.Millisecond)
+	mustWrite(umDir, "host-i18n/state.json", `{"schemaVersion":1,"locale":"zh-CN","depth":"deep"}`)
+	b3 := p.Bundle()
+	if b3.etag == b2.etag || b3.depth != "deep" || b3.dictCount != 3 || b3.patternCount != 2 {
+		t.Fatalf("expected deep hot-reload, got depth=%s exact=%d pat=%d", b3.depth, b3.dictCount, b3.patternCount)
+	}
+	if !strings.Contains(string(b3.rawBytes), `"Run":"立即运行"`) {
+		t.Fatalf("deep override missing in bundle")
+	}
+
+	// 4. Explicit source preference "codex-theme" overrides active usage-monitor
+	pCodex := NewI18nProvider(codexDir, umDir, "codex-theme")
+	if b := pCodex.Bundle(); b.source != "codex-theme" {
+		t.Fatalf("expected explicit codex-theme, got %s", b.source)
+	}
+
+	// 5. Explicit source preference "off" disables all i18n
+	pOff := NewI18nProvider(codexDir, umDir, "off")
+	if b := pOff.Bundle(); b.source != "none" || b.locale != "" {
+		t.Fatalf("expected none when off, got source=%s locale=%s", b.source, b.locale)
+	}
+
+	// 6. usage-monitor-only user (no codex-theme installed) works cleanly
+	pUMOnly := NewI18nProvider(filepath.Join(t.TempDir(), "missing"), umDir, "auto")
+	if b := pUMOnly.Bundle(); b.source != "usage-monitor" || b.locale != "zh-CN" {
+		t.Fatalf("expected usage-monitor only to work, got source=%s locale=%s", b.source, b.locale)
 	}
 }
