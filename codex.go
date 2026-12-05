@@ -52,7 +52,7 @@ type CodexI18n struct {
 }
 
 func defaultCodexDir() string {
-	if d := strings.TrimSpace(os.Getenv("AG_LAN_CODEX_DIR")); d != "" {
+	if d := strings.TrimSpace(os.Getenv("AGY_LAN_CODEX_DIR")); d != "" {
 		return d
 	}
 	home, _ := os.UserHomeDir()
@@ -60,7 +60,7 @@ func defaultCodexDir() string {
 }
 
 func defaultI18nSource() string {
-	return normalizeI18nSource(os.Getenv("AG_LAN_I18N_SOURCE"))
+	return normalizeI18nSource(os.Getenv("AGY_LAN_I18N_SOURCE"))
 }
 
 func normalizeI18nSource(raw string) string {
@@ -209,19 +209,19 @@ func (c *CodexI18n) codexI18nEnabled() bool {
 func (c *CodexI18n) build(stamp string) *i18nBundle {
 	switch c.sourcePref {
 	case "off":
-		return makeI18nBundle(stamp, []byte("/* ag-lan: i18n disabled */\n"), "none", "", "", 0, 0, false, "")
+		return makeI18nBundle(stamp, []byte("/* agy-lan: i18n disabled */\n"), "none", "", "", 0, 0, false, "")
 	case "usage-monitor":
 		if _, _, pp, st, ok := findActiveUsageMonitorHostI18n(c.usageMonitorDirs); ok {
 			if b, ok := buildUsageMonitorBundle(stamp, pp, st); ok {
 				return b
 			}
 		}
-		return makeI18nBundle(stamp, []byte("/* ag-lan: usage-monitor host-i18n not active */\n"), "none", "", "", 0, 0, false, "")
+		return makeI18nBundle(stamp, []byte("/* agy-lan: usage-monitor host-i18n not active */\n"), "none", "", "", 0, 0, false, "")
 	case "codex-theme":
 		if b, ok := c.buildCodexBundle(stamp); ok {
 			return b
 		}
-		return makeI18nBundle(stamp, []byte("/* ag-lan: codex-theme runtime not found */\n"), "none", "", "", 0, 0, false, "")
+		return makeI18nBundle(stamp, []byte("/* agy-lan: codex-theme runtime not found */\n"), "none", "", "", 0, 0, false, "")
 	default: // "auto"
 		if _, _, pp, st, ok := findActiveUsageMonitorHostI18n(c.usageMonitorDirs); ok {
 			if b, ok := buildUsageMonitorBundle(stamp, pp, st); ok {
@@ -231,7 +231,7 @@ func (c *CodexI18n) build(stamp string) *i18nBundle {
 		if b, ok := c.buildCodexBundle(stamp); ok {
 			return b
 		}
-		return makeI18nBundle(stamp, []byte("/* ag-lan: no active i18n provider */\n"), "none", "", "", 0, 0, false, "")
+		return makeI18nBundle(stamp, []byte("/* agy-lan: no active i18n provider */\n"), "none", "", "", 0, 0, false, "")
 	}
 }
 
@@ -279,7 +279,7 @@ func (c *CodexI18n) buildCodexBundle(stamp string) (*i18nBundle, bool) {
 	}
 
 	bootPayload := map[string]any{
-		"version": "ag-lan-live",
+		"version": "agy-lan-live",
 		"enabled": true,
 		"modules": map[string]bool{
 			"theme":             false,
@@ -309,7 +309,7 @@ func (c *CodexI18n) buildCodexBundle(stamp string) (*i18nBundle, bool) {
     const raw = typeof input === 'string' ? input : (input && input.url ? input.url : '');
     if (raw && raw.startsWith(targetOrigin)) {
       const rest = raw.slice(targetOrigin.length) || '/';
-      return origFetch.call(this, '/__ag_lan/worker-proxy' + rest, init);
+      return origFetch.call(this, '/__agy_lan/worker-proxy' + rest, init);
     }
     return origFetch.apply(this, arguments);
   };
@@ -394,7 +394,7 @@ func (c *CodexI18n) ServeWorkerProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no worker origin configured in user/custom.js", http.StatusNotFound)
 		return
 	}
-	rest := strings.TrimPrefix(r.URL.Path, "/__ag_lan/worker-proxy")
+	rest := strings.TrimPrefix(r.URL.Path, "/__agy_lan/worker-proxy")
 	if rest == "" {
 		rest = "/"
 	}

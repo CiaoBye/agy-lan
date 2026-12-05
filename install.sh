@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="${AG_LAN_REPO:-CiaoBye/ag-lan}"
-VERSION="${AG_LAN_VERSION:-latest}"
-PORT="${AG_LAN_PORT:-58900}"
+REPO="${AGY_LAN_REPO:-CiaoBye/agy-lan}"
+VERSION="${AGY_LAN_VERSION:-latest}"
+PORT="${AGY_LAN_PORT:-58900}"
 BIN_DIR="${HOME}/.local/bin"
-BIN_PATH="${BIN_DIR}/ag-lan"
-PLUGIN_DIR="${HOME}/.gemini/config/plugins/ag-lan"
+BIN_PATH="${BIN_DIR}/agy-lan"
+PLUGIN_DIR="${HOME}/.gemini/config/plugins/agy-lan"
 
 detect_os() {
   case "$(uname -s)" in
@@ -32,20 +32,20 @@ detect_arch() {
 
 mkdir -p "${BIN_DIR}" "${PLUGIN_DIR}/assets" "${PLUGIN_DIR}/sidecars/gateway"
 
-# 1. 安装 ag-lan 二进制（源码目录且已装 Go 时优先本地编译，否则下载 GitHub Release 预编译包）
+# 1. 安装 agy-lan 二进制（源码目录且已装 Go 时优先本地编译，否则下载 GitHub Release 预编译包）
 SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 
 if [ -n "${SCRIPT_DIR}" ] && [ -f "${SCRIPT_DIR}/go.mod" ] && [ -f "${SCRIPT_DIR}/main.go" ] && command -v go >/dev/null 2>&1; then
-  echo "==> 检测到本地源码与 Go 环境，正在编译 ag-lan..."
+  echo "==> 检测到本地源码与 Go 环境，正在编译 agy-lan..."
   (cd "${SCRIPT_DIR}" && go build -trimpath -ldflags="-s -w" -o "${BIN_PATH}.tmp" .)
   mv "${BIN_PATH}.tmp" "${BIN_PATH}"
 else
   OS="$(detect_os)"
   ARCH="$(detect_arch)"
-  ASSET="ag-lan-${OS}-${ARCH}"
+  ASSET="agy-lan-${OS}-${ARCH}"
   if [ "${VERSION}" = "latest" ]; then
     URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
   else
@@ -64,11 +64,13 @@ fi
 # 2. 写入 Antigravity 插件清单与 sidecar 配置
 cat > "${PLUGIN_DIR}/plugin.json" <<'EOF'
 {
-  "name": "ag-lan",
-  "displayName": "LAN Remote",
-  "version": "1.1.0",
+  "name": "agy-lan",
+  "displayName": "agy-lan",
+  "version": "1.2.0",
   "description": "极简纯局域网网关：在手机浏览器秒开官方 Antigravity 界面，自动兼容本地 usage-monitor 与 codex-theme 宿主汉化。关闭插件即停止后台服务。",
-  "logo": "assets/logo.svg"
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/CiaoBye/agy-lan",
+  "repository": "https://github.com/CiaoBye/agy-lan"
 }
 EOF
 
@@ -88,23 +90,28 @@ cat > "${PLUGIN_DIR}/sidecars/gateway/sidecar.json" <<EOF
   "command": "${BIN_PATH}",
   "args": [],
   "restart_policy": "always",
-  "display_name": "LAN Remote 局域网网关",
+  "display_name": "agy-lan 局域网网关",
   "description": "在局域网 :${PORT} 暴露官方 Antigravity Web 界面并自动兼容 usage-monitor / codex-theme 宿主汉化；默认家庭私网免密，也支持一次配对长期记住。",
   "env": {
-    "AG_LAN_PORT": "${PORT}"
+    "AGY_LAN_PORT": "${PORT}"
   }
 }
 EOF
 
 echo ""
-echo "✅ ag-lan (LAN Remote) 安装完成！"
+echo "✅ agy-lan 安装完成！"
 echo "   二进制路径: ${BIN_PATH}"
 echo "   插件路径:   ${PLUGIN_DIR}"
 echo ""
 echo "下一步："
-echo "  1. 重启或刷新 Antigravity，在 Customizations 中确认「LAN Remote」插件已开启。"
-echo "  2. 终端运行 ag-lan status 查看状态与局域网访问地址（默认端口 :${PORT}）。"
-echo "  3. 如在共享 Wi-Fi 下使用，建议运行 ag-lan mode pair 开启 6 位配对码保护。"
+echo "  1. 重启或刷新 Antigravity，在 Customizations 中确认「agy-lan」插件已开启。"
+echo "  2. 终端运行 agy-lan status 查看状态与局域网访问地址（默认端口 :${PORT}）。"
+echo "  3. 如在共享 Wi-Fi 下使用，建议运行 agy-lan mode pair 开启 6 位配对码保护。"
+
+if [ -d "${HOME}/.gemini/config/plugins/ag-lan" ]; then
+  echo ""
+  echo "提示：检测到旧版插件目录 ~/.gemini/config/plugins/ag-lan，如不再需要可手动删除以避免列表重复。"
+fi
 
 case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;

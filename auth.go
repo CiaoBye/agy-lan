@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	sessionCookieName = "ag_lan_session"
+	sessionCookieName = "agy_lan_session"
 	sessionMaxAgeSec  = 90 * 24 * 3600
 	pairCodeTTL       = 5 * time.Minute
 	maxPairAttempts   = 5
@@ -60,10 +60,10 @@ func NewLANAuth(dataDir string, defaultTrustLAN bool) *LANAuth {
 			SessionHashes: make(map[string]string),
 		},
 	}
-	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("AG_LAN_TRUST_LAN"))); raw != "" {
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("AGY_LAN_TRUST_LAN"))); raw != "" {
 		a.state.TrustLAN = raw == "1" || raw == "true" || raw == "yes"
 	}
-	// Persisted user choice (from `ag-lan mode`) wins across restarts.
+	// Persisted user choice (from `agy-lan mode`) wins across restarts.
 	a.load()
 	return a
 }
@@ -292,7 +292,7 @@ func (a *LANAuth) Middleware(next http.Handler) http.Handler {
 		}
 
 		// Localhost admin / control endpoints
-		if strings.HasPrefix(r.URL.Path, "/__ag_lan/admin/") {
+		if strings.HasPrefix(r.URL.Path, "/__agy_lan/admin/") {
 			if !isLoopbackIP(ip) {
 				http.Error(w, "forbidden: loopback only", http.StatusForbidden)
 				return
@@ -301,8 +301,11 @@ func (a *LANAuth) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Health & pairing endpoints
-		if r.URL.Path == "/__ag_lan/healthz" || r.URL.Path == "/__ag_lan/login" || r.URL.Path == "/__ag_lan/pair" {
+		// Health, pairing & static icon endpoints
+		switch r.URL.Path {
+		case "/__agy_lan/healthz", "/__agy_lan/login", "/__agy_lan/pair",
+			"/__agy_lan/favicon.svg", "/__agy_lan/apple-touch-icon.png",
+			"/favicon.svg", "/favicon.ico", "/apple-touch-icon.png":
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -320,7 +323,7 @@ func (a *LANAuth) Middleware(next http.Handler) http.Handler {
 		}
 
 		if strings.Contains(r.Header.Get("Accept"), "text/html") && r.Method == http.MethodGet {
-			http.Redirect(w, r, "/__ag_lan/login", http.StatusFound)
+			http.Redirect(w, r, "/__agy_lan/login", http.StatusFound)
 			return
 		}
 		http.Error(w, "unauthorized: pairing required", http.StatusUnauthorized)
@@ -372,6 +375,9 @@ const loginPageHTML = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<link rel="icon" type="image/svg+xml" href="/__agy_lan/favicon.svg" sizes="any" />
+<link rel="icon" type="image/png" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" />
+<link rel="apple-touch-icon" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" />
 <title>Antigravity 局域网配对</title>
 <style>
   :root { color-scheme: dark light; }
@@ -389,7 +395,7 @@ const loginPageHTML = `<!DOCTYPE html>
 <body>
 <div class="card">
   <h1>Antigravity 局域网配对</h1>
-  <p>在电脑终端运行 <code>ag-lan pair</code> 获取 6 位配对码，验证一次后浏览器会长期记住登录状态。</p>
+  <p>在电脑终端运行 <code>agy-lan pair</code> 获取 6 位配对码，验证一次后浏览器会长期记住登录状态。</p>
   <form id="f">
     <input id="c" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000" required autofocus />
     <button id="b" type="submit">连接</button>
@@ -402,7 +408,7 @@ document.getElementById('f').addEventListener('submit', async (ev) => {
   const btn = document.getElementById('b'), err = document.getElementById('e');
   btn.disabled = true; err.textContent = '';
   try {
-    const r = await fetch('/__ag_lan/pair', {
+    const r = await fetch('/__agy_lan/pair', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code: document.getElementById('c').value.trim(), label: navigator.userAgent.slice(0, 48) })

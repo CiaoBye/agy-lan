@@ -19,10 +19,10 @@ import (
 	"time"
 )
 
-const version = "1.1.0"
+const version = "1.2.0"
 
 func defaultPort() int {
-	if raw := strings.TrimSpace(os.Getenv("AG_LAN_PORT")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("AGY_LAN_PORT")); raw != "" {
 		if p, err := strconv.Atoi(raw); err == nil && p > 0 && p <= 65535 {
 			return p
 		}
@@ -31,14 +31,14 @@ func defaultPort() int {
 }
 
 func defaultDataDir() string {
-	if d := strings.TrimSpace(os.Getenv("AG_LAN_DATA_DIR")); d != "" {
+	if d := strings.TrimSpace(os.Getenv("AGY_LAN_DATA_DIR")); d != "" {
 		return d
 	}
 	if d := strings.TrimSpace(os.Getenv("ANTIGRAVITY_EXECUTABLE_DATA_DIR")); d != "" {
 		return d
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "ag-lan")
+	return filepath.Join(home, ".config", "agy-lan")
 }
 
 func detectLANIPv4() string {
@@ -94,17 +94,27 @@ func main() {
 			}
 			runRevokeCLI(defaultPort(), target)
 			return
+		case "update":
+			checkOnly := false
+			for _, arg := range os.Args[2:] {
+				if arg == "--check" || arg == "-c" || arg == "check" {
+					checkOnly = true
+				}
+			}
+			runUpdateCLI(defaultPort(), checkOnly)
+			return
 		case "version", "-v", "--version":
-			fmt.Println("ag-lan", version)
+			fmt.Println("agy-lan", version)
 			return
 		}
 	}
 
 	port := flag.Int("port", defaultPort(), "LAN HTTP/WebSocket listen port")
-	trustLAN := flag.Bool("trust-lan", true, "Allow passwordless access from private LAN (can toggle via 'ag-lan mode')")
+	trustLAN := flag.Bool("trust-lan", true, "Allow passwordless access from private LAN (can toggle via 'agy-lan mode')")
 	codexDir := flag.String("codex-dir", defaultCodexDir(), "Path to antigravity-codex-theme directory")
 	usageMonitorDir := flag.String("usage-monitor-dir", "", "Path to usage-monitor data or host-i18n directory (auto-detected if empty)")
 	i18nSource := flag.String("i18n-source", defaultI18nSource(), "Host i18n source: auto, usage-monitor, codex-theme, or off")
+	autoUpdate := flag.String("auto-update", defaultAutoUpdateMode(), "Auto-update mode: auto, notify, or off")
 	dataDir := flag.String("data-dir", defaultDataDir(), "Data directory for pairing state")
 	flag.Parse()
 
@@ -121,43 +131,73 @@ func main() {
 	disc.Start(5 * time.Second)
 	defer disc.Stop()
 
+	restartCh := make(chan struct{}, 1)
+	updater := NewUpdater(UpdaterConfig{
+		CurrentVersion: version,
+		Repo:           defaultUpdateRepo(),
+		Mode:           *autoUpdate,
+		PluginDir:      defaultPluginDir(),
+		ActiveCount:    proxy.ActiveWS,
+		OnRestart: func() {
+			select {
+			case restartCh <- struct{}{}:
+			default:
+			}
+		},
+	})
+	updater.Start()
+	defer updater.Stop()
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /__ag_lan/healthz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /__agy_lan/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"version":"` + version + `"}`))
 	})
-	mux.HandleFunc("GET /__ag_lan/login", auth.HandleLoginPage)
-	mux.HandleFunc("POST /__ag_lan/pair", auth.HandlePair)
-	mux.HandleFunc("GET /__ag_lan/i18n.js", codex.ServeJS)
-	mux.HandleFunc("GET /__ag_lan/codex-i18n.js", codex.ServeJS)
-	mux.HandleFunc("/__ag_lan/worker-proxy/", codex.ServeWorkerProxy)
-	mux.HandleFunc("/__ag_lan/worker-proxy", codex.ServeWorkerProxy)
+	mux.HandleFunc("GET /__agy_lan/favicon.svg", serveFaviconSVG)
+	mux.HandleFunc("GET /__agy_lan/apple-touch-icon.png", serveAppleTouchIconPNG)
+	mux.HandleFunc("GET /favicon.svg", serveFaviconSVG)
+	mux.HandleFunc("GET /favicon.ico", serveAppleTouchIconPNG)
+	mux.HandleFunc("GET /apple-touch-icon.png", serveAppleTouchIconPNG)
+	mux.HandleFunc("GET /__agy_lan/login", auth.HandleLoginPage)
+	mux.HandleFunc("POST /__agy_lan/pair", auth.HandlePair)
+	mux.HandleFunc("GET /__agy_lan/i18n.js", codex.ServeJS)
+	mux.HandleFunc("GET /__agy_lan/codex-i18n.js", codex.ServeJS)
+	mux.HandleFunc("/__agy_lan/worker-proxy/", codex.ServeWorkerProxy)
+	mux.HandleFunc("/__agy_lan/worker-proxy", codex.ServeWorkerProxy)
 
-	// Loopback-only admin control endpoints for CLI (`ag-lan status|pair|mode`)
-	mux.HandleFunc("GET /__ag_lan/admin/status", func(w http.ResponseWriter, r *http.Request) {
+	// Loopback-only admin control endpoints for CLI (`agy-lan status|pair|mode|update`)
+	mux.HandleFunc("GET /__agy_lan/admin/status", func(w http.ResponseWriter, r *http.Request) {
 		u := disc.Current()
 		cb := codex.Bundle()
+		up := updater.Status()
 		resp := map[string]any{
-			"version":       version,
-			"port":          *port,
-			"lan_ip":        detectLANIPv4(),
-			"trust_lan":     auth.TrustLAN(),
-			"paired_count":  auth.PairedCount(),
-			"connected":     u != nil,
-			"upstream":      u,
-			"i18n_source":   cb.source,
-			"i18n_locale":   cb.locale,
-			"i18n_depth":    cb.depth,
-			"i18n_entries":  cb.dictCount,
-			"i18n_patterns": cb.patternCount,
-			"custom_js":     cb.hasCustomJS,
-			"codex_etag":    cb.etag,
-			"worker_origin": cb.workerOrigin != "",
+			"version":           version,
+			"port":              *port,
+			"lan_ip":            detectLANIPv4(),
+			"trust_lan":         auth.TrustLAN(),
+			"paired_count":      auth.PairedCount(),
+			"connected":         u != nil,
+			"upstream":          u,
+			"active_ws":         proxy.ActiveWS(),
+			"i18n_source":       cb.source,
+			"i18n_locale":       cb.locale,
+			"i18n_depth":        cb.depth,
+			"i18n_entries":      cb.dictCount,
+			"i18n_patterns":     cb.patternCount,
+			"custom_js":         cb.hasCustomJS,
+			"codex_etag":        cb.etag,
+			"worker_origin":     cb.workerOrigin != "",
+			"auto_update":       up.Mode,
+			"latest_version":    up.LatestVersion,
+			"update_available":  up.UpdateAvailable,
+			"pending_restart":   up.PendingRestart,
+			"last_update_check": up.LastCheck,
+			"last_update_error": up.LastError,
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 	})
-	mux.HandleFunc("POST /__ag_lan/admin/pair-code", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /__agy_lan/admin/pair-code", func(w http.ResponseWriter, r *http.Request) {
 		code, exp, err := auth.NewPairCode()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -170,7 +210,7 @@ func main() {
 			"lan_url":    fmt.Sprintf("http://%s:%d", detectLANIPv4(), *port),
 		})
 	})
-	mux.HandleFunc("POST /__ag_lan/admin/mode", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /__agy_lan/admin/mode", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			TrustLAN bool `json:"trust_lan"`
 		}
@@ -185,11 +225,11 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"trust_lan": auth.TrustLAN()})
 	})
-	mux.HandleFunc("GET /__ag_lan/admin/devices", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /__agy_lan/admin/devices", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"devices": auth.ListDevices()})
 	})
-	mux.HandleFunc("POST /__ag_lan/admin/revoke", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /__agy_lan/admin/revoke", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID string `json:"id"`
 		}
@@ -205,13 +245,39 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": n, "paired_count": auth.PairedCount()})
 	})
+	mux.HandleFunc("POST /__agy_lan/admin/update", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			CheckOnly bool `json:"check_only"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+		defer cancel()
+
+		var (
+			res UpdateResult
+			err error
+		)
+		if req.CheckOnly {
+			res, err = updater.CheckOnly(ctx)
+		} else {
+			res, err = updater.CheckAndApply(ctx, true)
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+	})
 
 	mux.Handle("/", proxy)
 
 	addr := fmt.Sprintf("0.0.0.0:%d", *port)
 	ln, err := net.Listen("tcp4", addr)
 	if err != nil {
-		log.Fatalf("[ag-lan] failed to listen on %s: %v", addr, err)
+		log.Fatalf("[agy-lan] failed to listen on %s: %v", addr, err)
 	}
 
 	srv := &http.Server{
@@ -223,35 +289,42 @@ func main() {
 
 	lanIP := detectLANIPv4()
 	cb := codex.Bundle()
-	log.Printf("[ag-lan] v%s listening on http://%s:%d (trust_lan=%v, i18n=%s locale=%s exact=%d patterns=%d, custom_js=%v)",
-		version, lanIP, *port, auth.TrustLAN(), cb.source, cb.locale, cb.dictCount, cb.patternCount, cb.hasCustomJS)
+	log.Printf("[agy-lan] v%s listening on http://%s:%d (trust_lan=%v, auto_update=%s, i18n=%s locale=%s exact=%d patterns=%d, custom_js=%v)",
+		version, lanIP, *port, auth.TrustLAN(), normalizeAutoUpdateMode(*autoUpdate), cb.source, cb.locale, cb.dictCount, cb.patternCount, cb.hasCustomJS)
 
 	stopCh := make(chan os.Signal, 1)
 	signal.Notify(stopCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("[ag-lan] serve error: %v", err)
+			log.Fatalf("[agy-lan] serve error: %v", err)
 		}
 	}()
 
-	<-stopCh
-	log.Printf("[ag-lan] shutting down...")
+	select {
+	case <-stopCh:
+		log.Printf("[agy-lan] shutting down...")
+	case <-restartCh:
+		log.Printf("[agy-lan] restarting to activate updated binary...")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
 }
 
-func loopbackHTTPClient() *http.Client {
+func loopbackHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
 	return &http.Client{
 		Transport: &http.Transport{Proxy: nil},
-		Timeout:   5 * time.Second,
+		Timeout:   timeout,
 	}
 }
 
 func runStatusCLI(port int) {
-	resp, err := loopbackHTTPClient().Get(fmt.Sprintf("http://127.0.0.1:%d/__ag_lan/admin/status", port))
+	resp, err := loopbackHTTPClient(5*time.Second).Get(fmt.Sprintf("http://127.0.0.1:%d/__agy_lan/admin/status", port))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ag-lan 未在端口 %d 运行 (%v)\n", port, err)
+		fmt.Fprintf(os.Stderr, "agy-lan 未在端口 %d 运行 (%v)\n", port, err)
 		os.Exit(1)
 	}
 	defer resp.Body.Close()
@@ -260,9 +333,9 @@ func runStatusCLI(port int) {
 }
 
 func runPairCLI(port int) {
-	resp, err := loopbackHTTPClient().Post(fmt.Sprintf("http://127.0.0.1:%d/__ag_lan/admin/pair-code", port), "application/json", bytes.NewBufferString("{}"))
+	resp, err := loopbackHTTPClient(5*time.Second).Post(fmt.Sprintf("http://127.0.0.1:%d/__agy_lan/admin/pair-code", port), "application/json", bytes.NewBufferString("{}"))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ag-lan 未在端口 %d 运行 (%v)\n", port, err)
+		fmt.Fprintf(os.Stderr, "agy-lan 未在端口 %d 运行 (%v)\n", port, err)
 		os.Exit(1)
 	}
 	defer resp.Body.Close()
@@ -276,7 +349,7 @@ func runPairCLI(port int) {
 		os.Exit(1)
 	}
 	fmt.Printf("局域网地址: %s\n", out.LANURL)
-	fmt.Printf("登录配对页: %s/__ag_lan/login\n", out.LANURL)
+	fmt.Printf("登录配对页: %s/__agy_lan/login\n", out.LANURL)
 	fmt.Printf("6位配对码:  %s (5分钟有效)\n", out.Code)
 }
 
@@ -288,13 +361,13 @@ func runModeCLI(port int, mode string) {
 	case "pair", "strict":
 		trust = false
 	default:
-		fmt.Fprintln(os.Stderr, "用法: ag-lan mode [trust|pair]")
+		fmt.Fprintln(os.Stderr, "用法: agy-lan mode [trust|pair]")
 		os.Exit(2)
 	}
 	payload := fmt.Sprintf(`{"trust_lan":%v}`, trust)
-	resp, err := loopbackHTTPClient().Post(fmt.Sprintf("http://127.0.0.1:%d/__ag_lan/admin/mode", port), "application/json", strings.NewReader(payload))
+	resp, err := loopbackHTTPClient(5*time.Second).Post(fmt.Sprintf("http://127.0.0.1:%d/__agy_lan/admin/mode", port), "application/json", strings.NewReader(payload))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ag-lan 未在端口 %d 运行 (%v)\n", port, err)
+		fmt.Fprintf(os.Stderr, "agy-lan 未在端口 %d 运行 (%v)\n", port, err)
 		os.Exit(1)
 	}
 	defer resp.Body.Close()
@@ -306,9 +379,9 @@ func runModeCLI(port int, mode string) {
 }
 
 func runDevicesCLI(port int) {
-	resp, err := loopbackHTTPClient().Get(fmt.Sprintf("http://127.0.0.1:%d/__ag_lan/admin/devices", port))
+	resp, err := loopbackHTTPClient(5*time.Second).Get(fmt.Sprintf("http://127.0.0.1:%d/__agy_lan/admin/devices", port))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ag-lan 未在端口 %d 运行 (%v)\n", port, err)
+		fmt.Fprintf(os.Stderr, "agy-lan 未在端口 %d 运行 (%v)\n", port, err)
 		os.Exit(1)
 	}
 	defer resp.Body.Close()
@@ -331,13 +404,13 @@ func runDevicesCLI(port int) {
 
 func runRevokeCLI(port int, target string) {
 	if strings.TrimSpace(target) == "" {
-		fmt.Fprintln(os.Stderr, "用法: ag-lan revoke <设备ID前缀|all>")
+		fmt.Fprintln(os.Stderr, "用法: agy-lan revoke <设备ID前缀|all>")
 		os.Exit(2)
 	}
 	payload, _ := json.Marshal(map[string]string{"id": target})
-	resp, err := loopbackHTTPClient().Post(fmt.Sprintf("http://127.0.0.1:%d/__ag_lan/admin/revoke", port), "application/json", bytes.NewReader(payload))
+	resp, err := loopbackHTTPClient(5*time.Second).Post(fmt.Sprintf("http://127.0.0.1:%d/__agy_lan/admin/revoke", port), "application/json", bytes.NewReader(payload))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ag-lan 未在端口 %d 运行 (%v)\n", port, err)
+		fmt.Fprintf(os.Stderr, "agy-lan 未在端口 %d 运行 (%v)\n", port, err)
 		os.Exit(1)
 	}
 	defer resp.Body.Close()
@@ -352,4 +425,50 @@ func runRevokeCLI(port int, target string) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	fmt.Printf("已撤销 %d 台设备，当前剩余已配对设备: %d\n", out.Revoked, out.PairedCount)
+}
+
+func runUpdateCLI(port int, checkOnly bool) {
+	payload, _ := json.Marshal(map[string]bool{"check_only": checkOnly})
+	resp, err := loopbackHTTPClient(90*time.Second).Post(
+		fmt.Sprintf("http://127.0.0.1:%d/__agy_lan/admin/update", port),
+		"application/json",
+		bytes.NewReader(payload),
+	)
+	if err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			msg, _ := io.ReadAll(resp.Body)
+			fmt.Fprintf(os.Stderr, "检查/更新失败: %s\n", strings.TrimSpace(string(msg)))
+			os.Exit(1)
+		}
+		var out UpdateResult
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			fmt.Fprintf(os.Stderr, "解析更新响应失败: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(out.Message)
+		return
+	}
+
+	// Daemon not running on local port: perform check/update directly in-process.
+	u := NewUpdater(UpdaterConfig{
+		CurrentVersion: version,
+		Repo:           defaultUpdateRepo(),
+		Mode:           "auto",
+		PluginDir:      defaultPluginDir(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	var res UpdateResult
+	if checkOnly {
+		res, err = u.CheckOnly(ctx)
+	} else {
+		res, err = u.CheckAndApply(ctx, false)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "检查/更新失败: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(res.Message)
 }

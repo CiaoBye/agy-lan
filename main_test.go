@@ -2,12 +2,18 @@ package main
 
 import (
 	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -52,7 +58,7 @@ func TestLANAuthBoundaryAndPairing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pairReq := httptest.NewRequest(http.MethodPost, "http://192.168.1.10:58900/__ag_lan/pair", strings.NewReader(`{"code":"`+code+`"}`))
+	pairReq := httptest.NewRequest(http.MethodPost, "http://192.168.1.10:58900/__agy_lan/pair", strings.NewReader(`{"code":"`+code+`"}`))
 	pairReq.RemoteAddr = "192.168.1.50:12345"
 	pairReq.Header.Set("Origin", "http://192.168.1.10:58900")
 	pairRec := httptest.NewRecorder()
@@ -97,11 +103,11 @@ func TestLANAuthBoundaryAndPairing(t *testing.T) {
 		t.Fatalf("trust LAN expected 200, got %d", lanRec.Code)
 	}
 
-	// 7. Persisted mode survives restart even if AG_LAN_TRUST_LAN env is set
+	// 7. Persisted mode survives restart even if AGY_LAN_TRUST_LAN env is set
 	if err := auth.SetTrustLAN(false); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("AG_LAN_TRUST_LAN", "1")
+	t.Setenv("AGY_LAN_TRUST_LAN", "1")
 	reloaded := NewLANAuth(dir, true)
 	if reloaded.TrustLAN() {
 		t.Fatal("expected persisted trust_lan=false to win across restart")
@@ -193,7 +199,7 @@ func TestCodexI18nHotReloadAndGzip(t *testing.T) {
 	}
 
 	// Verify gzip ServeJS response
-	req := httptest.NewRequest(http.MethodGet, "/__ag_lan/codex-i18n.js", nil)
+	req := httptest.NewRequest(http.MethodGet, "/__agy_lan/codex-i18n.js", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
 	rec := httptest.NewRecorder()
 	c.ServeJS(rec, req)
@@ -211,15 +217,28 @@ func TestCodexI18nHotReloadAndGzip(t *testing.T) {
 }
 
 func TestTransformOfficialHTML(t *testing.T) {
-	raw := `<!DOCTYPE html><html lang="en"><head><link rel="preconnect" href="https://fonts.googleapis.com" crossorigin><script>window.__APP_CONFIG__={"csrfToken":"old"};</script></head><body></body></html>`
+	raw := `<!DOCTYPE html><html lang="en"><head>
+<link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
+<link
+  rel="icon"
+  type="image/svg+xml"
+  href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎁</text></svg>"
+/>
+<script>window.__APP_CONFIG__={"csrfToken":"old"};</script></head><body></body></html>`
 	out := string(transformOfficialHTML(raw, "new-tok", "abc123", "zh-CN"))
 	if strings.Contains(out, "fonts.googleapis.com\" crossorigin") {
 		t.Fatal("preconnect link should be stripped")
 	}
+	if strings.Contains(out, "🎁") {
+		t.Fatal("upstream gift emoji favicon should be stripped")
+	}
+	if !strings.Contains(out, `href="/__agy_lan/favicon.svg"`) || !strings.Contains(out, `href="/__agy_lan/apple-touch-icon.png"`) {
+		t.Fatal("official Antigravity favicon links not injected")
+	}
 	if !strings.Contains(out, `"csrfToken":"new-tok"`) {
 		t.Fatal("csrfToken not updated")
 	}
-	if !strings.Contains(out, `/__ag_lan/codex-i18n.js?v=abc123`) {
+	if !strings.Contains(out, `/__agy_lan/codex-i18n.js?v=abc123`) {
 		t.Fatal("codex-i18n.js not injected")
 	}
 	if !strings.Contains(out, `<html lang="zh-CN">`) {
@@ -230,6 +249,147 @@ func TestTransformOfficialHTML(t *testing.T) {
 	outEn := string(transformOfficialHTML(raw, "new-tok", "abc123", ""))
 	if !strings.Contains(outEn, `<html lang="en">`) {
 		t.Fatal("html lang should stay en when no i18n locale is active")
+	}
+
+	// Verify embedded favicon endpoints
+	svgRec := httptest.NewRecorder()
+	serveFaviconSVG(svgRec, httptest.NewRequest(http.MethodGet, "/__agy_lan/favicon.svg", nil))
+	if svgRec.Code != http.StatusOK || !strings.Contains(svgRec.Header().Get("Content-Type"), "image/svg+xml") || !strings.Contains(svgRec.Body.String(), "<svg") {
+		t.Fatalf("unexpected favicon.svg response: code=%d ct=%s", svgRec.Code, svgRec.Header().Get("Content-Type"))
+	}
+
+	pngRec := httptest.NewRecorder()
+	serveAppleTouchIconPNG(pngRec, httptest.NewRequest(http.MethodGet, "/__agy_lan/apple-touch-icon.png", nil))
+	if pngRec.Code != http.StatusOK || pngRec.Header().Get("Content-Type") != "image/png" || pngRec.Body.Len() < 1000 {
+		t.Fatalf("unexpected apple-touch-icon.png response: code=%d ct=%s len=%d", pngRec.Code, pngRec.Header().Get("Content-Type"), pngRec.Body.Len())
+	}
+}
+
+func TestUpdaterCheckVerifyAndReplace(t *testing.T) {
+	newBin := []byte("#!/bin/sh\necho agy-lan-v1.3.0\n")
+	sumBytes := sha256.Sum256(newBin)
+	validHash := hex.EncodeToString(sumBytes[:])
+
+	var currentTag atomic.Value
+	currentTag.Store("v1.3.0")
+	var corruptHash atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tag := currentTag.Load().(string)
+		switch r.URL.Path {
+		case "/CiaoBye/agy-lan/releases/latest":
+			http.Redirect(w, r, "/CiaoBye/agy-lan/releases/tag/"+tag, http.StatusFound)
+		case fmt.Sprintf("/CiaoBye/agy-lan/releases/download/%s/SHA256SUMS.txt", tag):
+			h := validHash
+			if corruptHash.Load() {
+				h = strings.Repeat("0", 64)
+			}
+			fmt.Fprintf(w, "%s  agy-lan-darwin-arm64\n", h)
+		case fmt.Sprintf("/CiaoBye/agy-lan/releases/download/%s/agy-lan-darwin-arm64", tag):
+			_, _ = w.Write(newBin)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	binDir := t.TempDir()
+	exePath := filepath.Join(binDir, "agy-lan")
+	if err := os.WriteFile(exePath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pluginDir := t.TempDir()
+	manifestPath := filepath.Join(pluginDir, "plugin.json")
+	if err := os.WriteFile(manifestPath, []byte(`{"name":"agy-lan","displayName":"agy-lan","version":"1.2.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var activeWS atomic.Int64
+	var restarted atomic.Bool
+	mkUpdater := func(curVer string) *Updater {
+		return NewUpdater(UpdaterConfig{
+			CurrentVersion: curVer,
+			Repo:           "CiaoBye/agy-lan",
+			Mode:           "auto",
+			PluginDir:      pluginDir,
+			ExePath:        exePath,
+			BaseURL:        srv.URL,
+			GOOS:           "darwin",
+			GOARCH:         "arm64",
+			HTTPClient:     srv.Client(),
+			ActiveCount:    activeWS.Load,
+			OnRestart:      func() { restarted.Store(true) },
+		})
+	}
+
+	// 1. Downgrade is refused
+	currentTag.Store("v1.1.0")
+	res, err := mkUpdater("1.2.0").CheckOnly(context.Background())
+	if err != nil || res.UpdateAvailable {
+		t.Fatalf("downgrade should not be available: res=%+v err=%v", res, err)
+	}
+
+	// 2. Prerelease tag is rejected
+	currentTag.Store("v1.3.0-rc1")
+	if _, err := mkUpdater("1.2.0").CheckOnly(context.Background()); err == nil {
+		t.Fatal("expected prerelease tag to be rejected")
+	}
+
+	// 3. SHA-256 mismatch aborts without overwriting existing binary
+	currentTag.Store("v1.3.0")
+	corruptHash.Store(true)
+	if _, err := mkUpdater("1.2.0").CheckAndApply(context.Background(), false); err == nil {
+		t.Fatal("expected checksum mismatch error")
+	}
+	if got, _ := os.ReadFile(exePath); string(got) != "old-binary" {
+		t.Fatalf("binary must remain unchanged on checksum mismatch, got %q", string(got))
+	}
+
+	// 4. Valid upgrade replaces binary, syncs plugin.json, and defers restart while WS active
+	corruptHash.Store(false)
+	activeWS.Store(1)
+	u := mkUpdater("1.2.0")
+	defer u.Stop()
+	res, err = u.CheckAndApply(context.Background(), false)
+	if err != nil || !res.Updated || res.Restarting {
+		t.Fatalf("expected deferred update when WS active, got res=%+v err=%v", res, err)
+	}
+	if got, _ := os.ReadFile(exePath); string(got) != string(newBin) {
+		t.Fatalf("expected replaced binary, got %q", string(got))
+	}
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest["version"] != "1.3.0" {
+		t.Fatalf("expected plugin.json version=1.3.0, got %v", manifest["version"])
+	}
+	if restarted.Load() {
+		t.Fatal("should not restart immediately while WS connection is active")
+	}
+
+	// 5. Windows binary replacement renames current to .old and CleanupOldBinary removes it
+	winExe := filepath.Join(t.TempDir(), "agy-lan.exe")
+	winTmp := filepath.Join(filepath.Dir(winExe), ".tmp-new")
+	_ = os.WriteFile(winExe, []byte("old-win"), 0o644)
+	_ = os.WriteFile(winTmp, []byte("new-win"), 0o644)
+	if err := replaceBinary(winTmp, winExe, "windows"); err != nil {
+		t.Fatalf("windows replaceBinary failed: %v", err)
+	}
+	if got, _ := os.ReadFile(winExe); string(got) != "new-win" {
+		t.Fatalf("expected new-win, got %q", string(got))
+	}
+	if _, err := os.Stat(winExe + ".old"); err != nil {
+		t.Fatalf("expected .old backup on windows: %v", err)
+	}
+	wu := NewUpdater(UpdaterConfig{ExePath: winExe})
+	wu.CleanupOldBinary()
+	if _, err := os.Stat(winExe + ".old"); !os.IsNotExist(err) {
+		t.Fatalf("expected .old to be cleaned up")
 	}
 }
 

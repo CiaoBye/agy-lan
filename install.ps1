@@ -1,26 +1,26 @@
 $ErrorActionPreference = "Stop"
 
-$Repo = if ($env:AG_LAN_REPO) { $env:AG_LAN_REPO } else { "CiaoBye/ag-lan" }
-$Version = if ($env:AG_LAN_VERSION) { $env:AG_LAN_VERSION } else { "latest" }
-$Port = if ($env:AG_LAN_PORT) { $env:AG_LAN_PORT } else { "58900" }
+$Repo = if ($env:AGY_LAN_REPO) { $env:AGY_LAN_REPO } else { "CiaoBye/agy-lan" }
+$Version = if ($env:AGY_LAN_VERSION) { $env:AGY_LAN_VERSION } else { "latest" }
+$Port = if ($env:AGY_LAN_PORT) { $env:AGY_LAN_PORT } else { "58900" }
 
 $BinDir = Join-Path $HOME ".local\bin"
-$BinPath = Join-Path $BinDir "ag-lan.exe"
-$PluginDir = Join-Path $HOME ".gemini\config\plugins\ag-lan"
+$BinPath = Join-Path $BinDir "agy-lan.exe"
+$PluginDir = Join-Path $HOME ".gemini\config\plugins\agy-lan"
 $AssetsDir = Join-Path $PluginDir "assets"
 $SidecarDir = Join-Path $PluginDir "sidecars\gateway"
 
 New-Item -ItemType Directory -Force -Path $BinDir, $AssetsDir, $SidecarDir | Out-Null
 
-# 1. 安装 ag-lan.exe（在源码目录且装有 Go 时优先本地编译，否则下载 Release 预编译包）
+# 1. 安装 agy-lan.exe（在源码目录且装有 Go 时优先本地编译，否则下载 Release 预编译包）
 $HasLocalSource = (Test-Path ".\go.mod") -and (Test-Path ".\main.go")
 $HasGo = $null -ne (Get-Command go -ErrorAction SilentlyContinue)
 
 if ($HasLocalSource -and $HasGo) {
-    Write-Host "==> 检测到本地源码与 Go 环境，正在编译 ag-lan.exe..."
+    Write-Host "==> 检测到本地源码与 Go 环境，正在编译 agy-lan.exe..."
     & go build -trimpath -ldflags="-s -w" -o $BinPath .
 } else {
-    $Asset = "ag-lan-windows-amd64.exe"
+    $Asset = "agy-lan-windows-amd64.exe"
     $Url = if ($Version -eq "latest") {
         "https://github.com/$Repo/releases/latest/download/$Asset"
     } else {
@@ -32,11 +32,13 @@ if ($HasLocalSource -and $HasGo) {
 
 # 2. 写入 Antigravity 插件清单与 sidecar 配置
 $PluginJson = @{
-    name        = "ag-lan"
-    displayName = "LAN Remote"
-    version     = "1.1.0"
+    name        = "agy-lan"
+    displayName = "agy-lan"
+    version     = "1.2.0"
     description = "极简纯局域网网关：在手机浏览器秒开官方 Antigravity 界面，自动兼容本地 usage-monitor 与 codex-theme 宿主汉化。关闭插件即停止后台服务。"
     logo        = "assets/logo.svg"
+    homepage    = "https://github.com/$Repo"
+    repository  = "https://github.com/$Repo"
 } | ConvertTo-Json -Depth 4
 [System.IO.File]::WriteAllText((Join-Path $PluginDir "plugin.json"), $PluginJson, [System.Text.UTF8Encoding]::new($false))
 
@@ -56,20 +58,20 @@ $SidecarJson = @{
     command        = $BinPath
     args           = @()
     restart_policy = "always"
-    display_name   = "LAN Remote 局域网网关"
+    display_name   = "agy-lan 局域网网关"
     description    = "在局域网 :$Port 暴露官方 Antigravity Web 界面并自动兼容 usage-monitor / codex-theme 宿主汉化；默认家庭私网免密，也支持一次配对长期记住。"
     env            = @{
-        AG_LAN_PORT = "$Port"
+        AGY_LAN_PORT = "$Port"
     }
 } | ConvertTo-Json -Depth 4
 [System.IO.File]::WriteAllText((Join-Path $SidecarDir "sidecar.json"), $SidecarJson, [System.Text.UTF8Encoding]::new($false))
 
 Write-Host ""
-Write-Host "✅ ag-lan (LAN Remote) 安装完成！"
+Write-Host "✅ agy-lan 安装完成！"
 Write-Host "   二进制路径: $BinPath"
 Write-Host "   插件路径:   $PluginDir"
 Write-Host ""
 Write-Host "下一步："
-Write-Host "  1. 重启或刷新 Antigravity，在 Customizations 中确认「LAN Remote」插件已开启。"
+Write-Host "  1. 重启或刷新 Antigravity，在 Customizations 中确认「agy-lan」插件已开启。"
 Write-Host "  2. 若手机连不上，请在 Windows 防火墙中放行入站 TCP 端口 $Port（仅限专用网络）。"
-Write-Host "  3. 如需命令行使用 ag-lan status / pair，请将 $BinDir 加入用户 PATH。"
+Write-Host "  3. 如需命令行使用 agy-lan status / pair / update，请将 $BinDir 加入用户 PATH。"

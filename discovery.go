@@ -68,7 +68,7 @@ func newLoopbackTLSClient(timeout time.Duration) *http.Client {
 func defaultDaemonDirs() []string {
 	home, _ := os.UserHomeDir()
 	var dirs []string
-	if custom := strings.TrimSpace(os.Getenv("AG_LAN_DAEMON_DIR")); custom != "" {
+	if custom := strings.TrimSpace(os.Getenv("AGY_LAN_DAEMON_DIR")); custom != "" {
 		dirs = append(dirs, custom)
 	}
 	if home != "" {
@@ -154,9 +154,9 @@ func (d *Discoverer) setCurrent(next *Upstream) {
 
 	if changed {
 		if next != nil {
-			log.Printf("[ag-lan] connected to Antigravity %s (pid=%d port=%d)", next.Version, next.PID, next.Port)
+			log.Printf("[agy-lan] connected to Antigravity %s (pid=%d port=%d)", next.Version, next.PID, next.Port)
 		} else {
-			log.Printf("[ag-lan] waiting for Antigravity desktop instance...")
+			log.Printf("[agy-lan] waiting for Antigravity desktop instance...")
 		}
 		if cb != nil {
 			cb(next)

@@ -107,7 +107,7 @@ func resolveUsageMonitorHostI18nDirs(explicitDir string) []string {
 	if explicitDir != "" {
 		addDir(explicitDir)
 	}
-	if envDir := os.Getenv("AG_LAN_USAGE_MONITOR_DIR"); strings.TrimSpace(envDir) != "" {
+	if envDir := os.Getenv("AGY_LAN_USAGE_MONITOR_DIR"); strings.TrimSpace(envDir) != "" {
 		addDir(envDir)
 	}
 	if envData := os.Getenv("USAGE_MONITOR_DATA_DIR"); strings.TrimSpace(envData) != "" {
@@ -249,7 +249,7 @@ func buildUsageMonitorBundle(stamp, packPath string, st hostI18nState) (*i18nBun
 	}
 
 	var buf bytes.Buffer
-	buf.WriteString("/* ag-lan: usage-monitor host-i18n runtime */\n")
+	buf.WriteString("/* agy-lan: usage-monitor host-i18n runtime */\n")
 	buf.WriteString(usageMonitorTranslatorJSHead)
 	buf.Write(payloadJSON)
 	buf.WriteString(usageMonitorTranslatorJSTail)
@@ -262,7 +262,7 @@ func buildUsageMonitorBundle(stamp, packPath string, st hostI18nState) (*i18nBun
 // (exact map + case-insensitive short exact + bucketed regex patterns + React text-node run merging).
 const usageMonitorTranslatorJSHead = `((payload) => {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
-  const GLOBAL_KEY = '__AGLanUsageMonitorHostI18n';
+  const GLOBAL_KEY = '__AGYLanUsageMonitorHostI18n';
   if (window[GLOBAL_KEY] && window[GLOBAL_KEY].revision === payload.revision) return;
 
   const FRAME_NODE_BUDGET = 450;

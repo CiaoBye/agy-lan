@@ -19,16 +19,19 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
 var (
-	reAppCSRF       = regexp.MustCompile(`"csrfToken":"[^"]*"`)
-	rePreconnect    = regexp.MustCompile(`(?s)<link\s+rel="preconnect"\s+href="https?://(?:fonts\.|[a-z0-9-]+\.)?(?:gstatic|googleapis)\.com[^"]*"\s*(?:crossorigin)?\s*/?>\s*`)
-	reGoogleFonts   = regexp.MustCompile(`@import\s+url\(\s*(?:'https://fonts\.googleapis\.com/[^'\r\n]*'|"https://fonts\.googleapis\.com/[^"\r\n]*"|https://fonts\.googleapis\.com/[^)\s\r\n]*)\s*\)\s*;?`)
-	reValidRPCPath  = regexp.MustCompile(`^/exa\.language_server_pb\.[A-Za-z0-9_.]+/[A-Za-z0-9_]+$`)
+	reAppCSRF        = regexp.MustCompile(`"csrfToken":"[^"]*"`)
+	rePreconnect     = regexp.MustCompile(`(?s)<link\s+rel="preconnect"\s+href="https?://(?:fonts\.|[a-z0-9-]+\.)?(?:gstatic|googleapis)\.com[^"]*"\s*(?:crossorigin)?\s*/?>\s*`)
+	reUpstreamIcon   = regexp.MustCompile(`(?is)<link\b(?:[^>"']|"[^"]*"|'[^']*')*\brel=["'](?:shortcut\s+)?icon["'](?:[^>"']|"[^"]*"|'[^']*')*>\s*`)
+	reAppleTouchIcon = regexp.MustCompile(`(?is)<link\b(?:[^>"']|"[^"]*"|'[^']*')*\brel=["']apple-touch-icon(?:-precomposed)?["'](?:[^>"']|"[^"]*"|'[^']*')*>\s*`)
+	reGoogleFonts    = regexp.MustCompile(`@import\s+url\(\s*(?:'https://fonts\.googleapis\.com/[^'\r\n]*'|"https://fonts\.googleapis\.com/[^"\r\n]*"|https://fonts\.googleapis\.com/[^)\s\r\n]*)\s*\)\s*;?`)
+	reValidRPCPath   = regexp.MustCompile(`^/exa\.language_server_pb\.[A-Za-z0-9_.]+/[A-Za-z0-9_]+$`)
 	staticCachePath = map[string]bool{
 		"/main.js":              true,
 		"/jetbox.css":           true,
@@ -55,6 +58,7 @@ type Proxy struct {
 	transport  *http.Transport
 	httpClient *http.Client
 	wsUpgrader websocket.Upgrader
+	activeWS   atomic.Int64
 
 	cacheMu     sync.RWMutex
 	cachePort   int
@@ -89,6 +93,10 @@ func NewProxy(disc *Discoverer, codex *CodexI18n) *Proxy {
 	}
 }
 
+func (p *Proxy) ActiveWS() int64 {
+	return p.activeWS.Load()
+}
+
 func (p *Proxy) OnUpstreamChange(u *Upstream) {
 	p.cacheMu.Lock()
 	p.cachePort = 0
@@ -110,7 +118,7 @@ func (p *Proxy) prewarmMainJS(u *Upstream) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if _, err := p.fetchAndCacheAsset(ctx, u, "/main.js"); err == nil {
-		log.Printf("[ag-lan] pre-warmed /main.js gzip cache")
+		log.Printf("[agy-lan] pre-warmed /main.js gzip cache")
 	}
 }
 
@@ -125,7 +133,7 @@ func (p *Proxy) getUpstream() *Upstream {
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 
-	if path == "/__ag_lan/rpc-mux" {
+	if path == "/__agy_lan/rpc-mux" {
 		p.handleRPCMux(w, r)
 		return
 	}
@@ -238,13 +246,18 @@ func transformOfficialHTML(htmlStr, csrfToken, codexTag, htmlLang string) []byte
 		htmlStr = strings.Replace(htmlStr, `<html lang="en">`, fmt.Sprintf(`<html lang=%q>`, htmlLang), 1)
 	}
 	htmlStr = rePreconnect.ReplaceAllString(htmlStr, "")
+	htmlStr = reUpstreamIcon.ReplaceAllString(htmlStr, "")
+	htmlStr = reAppleTouchIcon.ReplaceAllString(htmlStr, "")
 
-	inject := fmt.Sprintf(`    <meta name="apple-mobile-web-app-capable" content="yes" />
+	inject := fmt.Sprintf(`    <link rel="icon" type="image/svg+xml" href="/__agy_lan/favicon.svg" sizes="any" />
+    <link rel="icon" type="image/png" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Antigravity" />
     <style>html, body { touch-action: manipulation; }</style>
     <script>%s</script>
-    <script src="/__ag_lan/codex-i18n.js?v=%s" defer></script>
+    <script src="/__agy_lan/codex-i18n.js?v=%s" defer></script>
 `, injectedBootstrapJS, codexTag)
 
 	if strings.Contains(htmlStr, "</head>") {
@@ -403,6 +416,8 @@ func (p *Proxy) relayWebSocket(w http.ResponseWriter, r *http.Request, u *Upstre
 	if err != nil {
 		return
 	}
+	p.activeWS.Add(1)
+	defer p.activeWS.Add(-1)
 	defer clientConn.Close()
 
 	dialer := websocket.Dialer{
@@ -467,6 +482,8 @@ func (p *Proxy) handleRPCMux(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	p.activeWS.Add(1)
+	defer p.activeWS.Add(-1)
 	defer conn.Close()
 	conn.SetReadLimit(4 << 20)
 
@@ -658,6 +675,9 @@ func (p *Proxy) handleRPCMux(w http.ResponseWriter, r *http.Request) {
 
 const waitingSplashHTML = `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/__agy_lan/favicon.svg" sizes="any" />
+<link rel="icon" type="image/png" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" />
+<link rel="apple-touch-icon" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" />
 <meta http-equiv="refresh" content="3"><title>Antigravity 局域网</title>
 <style>body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#0d0d0f;color:#e4e4e7;font-family:-apple-system,sans-serif;text-align:center;padding:24px}</style>
 </head><body><div><h3>正在连接本机 Antigravity…</h3><p style="color:#a1a1aa;font-size:14px">请确认电脑上的 Antigravity 桌面应用已启动，页面将自动刷新。</p></div></body></html>`
@@ -706,7 +726,7 @@ const injectedBootstrapJS = `(() => {
     if (sockPromise) return sockPromise;
     sockPromise = new Promise((resolve, reject) => {
       let opened = false;
-      const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/__ag_lan/rpc-mux");
+      const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/__agy_lan/rpc-mux");
       ws.binaryType = "arraybuffer";
       ws.onopen = () => { opened = true; sock = ws; resolve(ws); };
       ws.onmessage = (ev) => {

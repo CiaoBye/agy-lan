@@ -1,4 +1,4 @@
-module ag-lan
+module agy-lan
 
 go 1.24
 
