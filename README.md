@@ -1,0 +1,158 @@
+# ag-lan (LAN Remote)
+
+极简、纯局域网的 **Antigravity** 手机远程访问插件。
+
+在家里或办公室同一 Wi-Fi 下，手机 / 平板浏览器直接打开 `http://<电脑局域网IP>:58900`，即可秒开电脑上正在运行的官方 Antigravity 桌面端界面；以 Antigravity 原生 Sidecar 插件形式托管，**打开插件即启动，关闭插件即停止后台服务**。
+
+---
+
+## 核心特性
+
+- **原汁原味官方界面**：自动发现本机正在运行的 Antigravity `language_server`（兼容桌面端与 CLI daemon），自动同步 CSRF Token，无需手动查端口。
+- **专为手机浏览器优化**：
+  - **单 WebSocket 流式 RPC 多路复用**：将 `Subscribe* / Watch* / *Stream` 长连接收敛到同一条 WebSocket，彻底解决 iOS Safari 在 HTTP/1.1 下 6 连接上限导致的卡死问题。
+  - **静态资源 Gzip 内存缓存 + ETag**：`/main.js` 等大体积前端资源启动预热并按需 304 复用，手机端秒开。
+  - **外网字体/遥测快断**：移除阻塞渲染的 Google Fonts 与外网遥测请求，国内弱网环境下不白屏卡顿。
+  - **PWA 友好**：支持 iOS Safari「添加到主屏幕」，获得近似原生 App 的全屏体验。
+- **纯局域网安全边界**：
+  - 硬拦截公网来源 IP，并拒绝任何携带反向代理头（`X-Forwarded-For`、`CF-Connecting-IP` 等）的请求，杜绝被意外暴露到公网。
+  - 所有写操作与 WebSocket 升级强制同源校验（防局域网跨站 CSRF）。
+  - 支持两种访问模式，随时热切换：
+    - **家庭私网免密模式**（默认，`trust`）：同局域网打开即用，最省心。
+    - **严格配对模式**（`pair`）：适合公司/共享 Wi-Fi，通过 6 位一次性配对码（5 分钟有效、输错 5 次自动作废）完成配对，单次验证记住 90 天，并支持随时查看/踢出已配对设备。
+- **可选 `codex-theme` 实时汉化联动**：
+  - 若电脑本机安装了 `antigravity-codex-theme`（位于 `~/.gemini/antigravity/codex-theme`），手机端会自动加载汉化词典及覆盖项，且修改文件后自动热重载。
+  - **未安装 `codex-theme` 也能直接使用**，自动降级为原版界面，零依赖不报错。
+
+---
+
+## 快速安装
+
+> 无需安装 Go 环境，一键脚本会自动从 GitHub Releases 下载对应平台的预编译二进制并注册 Antigravity 插件。
+
+### macOS / Linux
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/CiaoBye/ag-lan/main/install.sh | bash
+```
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/CiaoBye/ag-lan/main/install.ps1 | iex
+```
+
+### 从源码编译安装（需要 Go 1.24+）
+
+```bash
+git clone https://github.com/CiaoBye/ag-lan.git
+cd ag-lan
+./install.sh
+```
+
+> 安装脚本检测到当前目录存在源码且本机装有 Go 时，会自动优先本地 `go build`。
+
+---
+
+## 使用方法
+
+### 1. 在 Antigravity 中开启插件
+
+安装完成后，重启或刷新 Antigravity，进入 **Customizations（自定义 / 插件）**，确认 **LAN Remote (`ag-lan`)** 已处于开启状态。
+
+### 2. 在手机浏览器打开
+
+在电脑终端运行：
+
+```bash
+ag-lan status
+```
+
+查看输出中的 `lan_ip` 与 `port`（默认 `58900`），确认手机与电脑处于同一局域网后，在手机浏览器访问：
+
+```text
+http://<你的电脑局域网IP>:58900
+```
+
+> **iOS 小技巧**：在 Safari 打开后，点击底部「分享 → 添加到主屏幕」，之后点桌面图标就能全屏秒开。
+
+### 3. （可选）共享 Wi-Fi 下开启 6 位配对码保护
+
+默认开启家庭私网免密模式；如果你在公司、学校或合租 Wi-Fi 下使用，建议切换到严格配对模式：
+
+```bash
+# 1. 切换为严格配对模式（持久化生效，重启不丢失）
+ag-lan mode pair
+
+# 2. 生成 6 位一次性配对码（5 分钟有效）
+ag-lan pair
+```
+
+手机打开网页后会自动跳转到配对页，输入 6 位配对码即可长期记住登录状态（90 天）。
+
+---
+
+## 命令行速查
+
+所有管理命令仅通过 `127.0.0.1` 回环接口与本机运行中的 `ag-lan` 通信：
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `ag-lan status` | 查看运行状态、局域网 IP、是否连上 Antigravity、当前模式与汉化条目数 |
+| `ag-lan mode trust` | 切换为家庭私网免密模式（默认） |
+| `ag-lan mode pair` | 切换为严格配对模式（仅已配对设备可访问） |
+| `ag-lan pair` | 生成一个新的 6 位一次性配对码（5 分钟有效，错 5 次作废） |
+| `ag-lan devices` | 列出所有已配对设备的 ID 前缀与标识 |
+| `ag-lan revoke <前缀>` | 撤销指定设备的登录状态（至少 4 位 ID 前缀） |
+| `ag-lan revoke all` | 一键注销全部已配对设备 |
+| `ag-lan version` | 查看当前版本号 |
+
+---
+
+## 自定义配置（环境变量 / 参数）
+
+如需修改默认端口或目录，可以编辑 `~/.gemini/config/plugins/ag-lan/sidecars/gateway/sidecar.json` 中的 `env` 字段（或在手动运行时传入环境变量）：
+
+| 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `AG_LAN_PORT` | `58900` | 局域网监听端口（同时影响 CLI 访问端口） |
+| `AG_LAN_TRUST_LAN` | `true` | 首次启动时的默认私网免密开关（被 `ag-lan mode` 持久化后以持久化状态为准） |
+| `AG_LAN_DATA_DIR` | `~/.config/ag-lan` | 配对设备哈希与访问模式状态保存目录 |
+| `AG_LAN_CODEX_DIR` | `~/.gemini/antigravity/codex-theme` | 可选 `codex-theme` 目录路径 |
+| `AG_LAN_DAEMON_DIR` | 自动探测 `~/.gemini/antigravity/daemon` 等 | 自定义 Antigravity daemon 发现目录 |
+
+---
+
+## 常见问题
+
+**Q：手机浏览器一直转圈或无法访问？**
+- 确认手机和电脑连的是同一个 Wi-Fi，且路由器未开启「AP 隔离 / 访客网络」。
+- 在电脑终端运行 `ag-lan status`：若提示未运行，请确认 Antigravity 中 `LAN Remote` 插件已启用；若 `connected` 为 `false`，请确认 Antigravity 桌面端已打开。
+- 检查系统防火墙：macOS 可在「系统设置 → 网络 → 防火墙」允许 `ag-lan` 传入连接；Windows 需放行专用网络入站 TCP 端口 `58900`。
+
+**Q：终端提示 `ag-lan: command not found`？**
+- 将 `~/.local/bin` 加入你的 `PATH` 环境变量后重启终端：
+  ```bash
+  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+  ```
+
+**Q：我没有安装 `codex-theme` 汉化，可以使用吗？**
+- 完全可以。`ag-lan` 检测到本地没有 `codex-theme` 时会自动跳过汉化脚本，直接提供原版 Antigravity 界面。
+
+---
+
+## 卸载
+
+macOS / Linux：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/CiaoBye/ag-lan/main/uninstall.sh | bash
+```
+
+或在仓库目录运行 `./uninstall.sh`，随后重启 Antigravity 即可。
+
+---
+
+## License
+
+[MIT](./LICENSE)
