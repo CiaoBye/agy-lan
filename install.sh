@@ -30,7 +30,7 @@ detect_arch() {
   esac
 }
 
-mkdir -p "${BIN_DIR}" "${PLUGIN_DIR}/assets" "${PLUGIN_DIR}/sidecars/gateway"
+mkdir -p "${BIN_DIR}" "${PLUGIN_DIR}/assets" "${PLUGIN_DIR}/sidecars/gateway" "${PLUGIN_DIR}/skills/agy-lan"
 
 # 1. 安装 agy-lan 二进制（源码目录且已装 Go 时优先本地编译，否则下载 GitHub Release 预编译包）
 SCRIPT_DIR=""
@@ -61,18 +61,25 @@ if [ "$(uname -s)" = "Darwin" ]; then
   xattr -d com.apple.quarantine "${BIN_PATH}" 2>/dev/null || true
 fi
 
-# 2. 写入 Antigravity 插件清单与 sidecar 配置
+# 2. 写入 Antigravity 插件清单、Skill 与 sidecar 配置
 cat > "${PLUGIN_DIR}/plugin.json" <<'EOF'
 {
   "name": "agy-lan",
   "displayName": "agy-lan",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "极简纯局域网网关：在手机浏览器秒开官方 Antigravity 界面，自动兼容本地 usage-monitor 与 codex-theme 宿主汉化。关闭插件即停止后台服务。",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/CiaoBye/agy-lan",
-  "repository": "https://github.com/CiaoBye/agy-lan"
+  "repository": "https://github.com/CiaoBye/agy-lan",
+  "suggestedPrompts": [
+    "查看 agy-lan 状态并把手机局域网访问地址发给我",
+    "切换为严格配对模式并生成一个 6 位配对码",
+    "检查并更新 agy-lan 到最新版本"
+  ]
 }
 EOF
+
+"${BIN_PATH}" skill -o "${PLUGIN_DIR}/skills/agy-lan/SKILL.md"
 
 cat > "${PLUGIN_DIR}/assets/logo.svg" <<'EOF'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">

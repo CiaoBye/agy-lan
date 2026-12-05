@@ -9,8 +9,9 @@ $BinPath = Join-Path $BinDir "agy-lan.exe"
 $PluginDir = Join-Path $HOME ".gemini\config\plugins\agy-lan"
 $AssetsDir = Join-Path $PluginDir "assets"
 $SidecarDir = Join-Path $PluginDir "sidecars\gateway"
+$SkillDir = Join-Path $PluginDir "skills\agy-lan"
 
-New-Item -ItemType Directory -Force -Path $BinDir, $AssetsDir, $SidecarDir | Out-Null
+New-Item -ItemType Directory -Force -Path $BinDir, $AssetsDir, $SidecarDir, $SkillDir | Out-Null
 
 # 1. 安装 agy-lan.exe（在源码目录且装有 Go 时优先本地编译，否则下载 Release 预编译包）
 $HasLocalSource = (Test-Path ".\go.mod") -and (Test-Path ".\main.go")
@@ -30,17 +31,24 @@ if ($HasLocalSource -and $HasGo) {
     Invoke-WebRequest -Uri $Url -OutFile $BinPath
 }
 
-# 2. 写入 Antigravity 插件清单与 sidecar 配置
+# 2. 写入 Antigravity 插件清单、Skill 与 sidecar 配置
 $PluginJson = @{
-    name        = "agy-lan"
-    displayName = "agy-lan"
-    version     = "1.2.0"
-    description = "极简纯局域网网关：在手机浏览器秒开官方 Antigravity 界面，自动兼容本地 usage-monitor 与 codex-theme 宿主汉化。关闭插件即停止后台服务。"
-    logo        = "assets/logo.svg"
-    homepage    = "https://github.com/$Repo"
-    repository  = "https://github.com/$Repo"
+    name             = "agy-lan"
+    displayName      = "agy-lan"
+    version          = "1.2.1"
+    description      = "极简纯局域网网关：在手机浏览器秒开官方 Antigravity 界面，自动兼容本地 usage-monitor 与 codex-theme 宿主汉化。关闭插件即停止后台服务。"
+    logo             = "assets/logo.svg"
+    homepage         = "https://github.com/$Repo"
+    repository       = "https://github.com/$Repo"
+    suggestedPrompts = @(
+        "查看 agy-lan 状态并把手机局域网访问地址发给我",
+        "切换为严格配对模式并生成一个 6 位配对码",
+        "检查并更新 agy-lan 到最新版本"
+    )
 } | ConvertTo-Json -Depth 4
 [System.IO.File]::WriteAllText((Join-Path $PluginDir "plugin.json"), $PluginJson, [System.Text.UTF8Encoding]::new($false))
+
+& $BinPath skill -o (Join-Path $SkillDir "SKILL.md")
 
 $LogoSvg = @'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">

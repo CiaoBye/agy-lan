@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const version = "1.2.0"
+const version = "1.2.1"
 
 func defaultPort() int {
 	if raw := strings.TrimSpace(os.Getenv("AGY_LAN_PORT")); raw != "" {
@@ -102,6 +102,9 @@ func main() {
 				}
 			}
 			runUpdateCLI(defaultPort(), checkOnly)
+			return
+		case "skill":
+			runSkillCLI(os.Args[2:])
 			return
 		case "version", "-v", "--version":
 			fmt.Println("agy-lan", version)

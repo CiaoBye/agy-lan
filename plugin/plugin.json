@@ -1,9 +1,14 @@
 {
   "name": "agy-lan",
   "displayName": "agy-lan",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "极简纯局域网网关：在手机浏览器秒开官方 Antigravity 界面，自动兼容本地 usage-monitor 与 codex-theme 宿主汉化。关闭插件即停止后台服务。",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/CiaoBye/agy-lan",
-  "repository": "https://github.com/CiaoBye/agy-lan"
+  "repository": "https://github.com/CiaoBye/agy-lan",
+  "suggestedPrompts": [
+    "查看 agy-lan 状态并把手机局域网访问地址发给我",
+    "切换为严格配对模式并生成一个 6 位配对码",
+    "检查并更新 agy-lan 到最新版本"
+  ]
 }

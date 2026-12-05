@@ -32,15 +32,19 @@
 
 ## 快速安装
 
-> 无需安装 Go 环境，一键脚本会自动从 GitHub Releases 下载对应平台的预编译二进制并注册 Antigravity 插件。
+> 无需安装 Go 环境，一键脚本会自动从 GitHub Releases 下载对应平台的预编译二进制，并自动注册 Antigravity 插件与内置 `agy-lan` Agent Skill。
 
-### macOS / Linux
+### 方式一：直接让 Antigravity / AI Agent 帮你安装与管理
+
+直接把本仓库地址或 [SKILL.md](./plugin/skills/agy-lan/SKILL.md) 发给 Agent，说「帮我安装 `agy-lan`」即可。安装完成后，插件自带 `agy-lan` Skill，后续可直接用自然语言让 Agent 查手机访问地址、生成配对码、切换模式、排障或检查更新。
+
+### 方式二：macOS / Linux 一键安装
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/CiaoBye/agy-lan/main/install.sh | bash
 ```
 
-### Windows (PowerShell)
+### 方式三：Windows (PowerShell) 一键安装
 
 ```powershell
 irm https://raw.githubusercontent.com/CiaoBye/agy-lan/main/install.ps1 | iex

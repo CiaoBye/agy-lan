@@ -391,6 +391,22 @@ func TestUpdaterCheckVerifyAndReplace(t *testing.T) {
 	if _, err := os.Stat(winExe + ".old"); !os.IsNotExist(err) {
 		t.Fatalf("expected .old to be cleaned up")
 	}
+
+	// 6. syncPluginSkill writes embedded SKILL.md only when plugin.json exists
+	emptyDir := t.TempDir()
+	if err := syncPluginSkill(emptyDir); err != nil {
+		t.Fatalf("syncPluginSkill on empty dir failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(emptyDir, "skills", "agy-lan", "SKILL.md")); !os.IsNotExist(err) {
+		t.Fatal("should not create SKILL.md when plugin.json does not exist")
+	}
+	if err := syncPluginSkill(pluginDir); err != nil {
+		t.Fatalf("syncPluginSkill on installed plugin dir failed: %v", err)
+	}
+	skillBytes, err := os.ReadFile(filepath.Join(pluginDir, "skills", "agy-lan", "SKILL.md"))
+	if err != nil || !strings.Contains(string(skillBytes), "name: agy-lan") {
+		t.Fatalf("expected synced SKILL.md with frontmatter, err=%v", err)
+	}
 }
 
 func TestUsageMonitorHostI18nAutoAndHotReload(t *testing.T) {

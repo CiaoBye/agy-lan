@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test -race -v ./...
+      - name: Check shell script syntax
+        run: |
+          bash -n install.sh
+          bash -n uninstall.sh

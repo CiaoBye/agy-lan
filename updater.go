@@ -189,6 +189,9 @@ func (u *Updater) Status() UpdateStatus {
 
 func (u *Updater) Start() {
 	u.CleanupOldBinary()
+	if err := syncPluginSkill(u.cfg.PluginDir); err != nil {
+		log.Printf("[agy-lan] warning: failed to sync plugin SKILL.md: %v", err)
+	}
 	if u.cfg.Mode == "off" {
 		return
 	}
