@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,38 +21,16 @@ import (
 	"time"
 )
 
-const (
-	defaultGitHubRepo      = "CiaoBye/agy-lan"
-	defaultGitHubBaseURL   = "https://github.com"
-	defaultUpdateInterval  = 12 * time.Hour
-	defaultUpdateDelay     = 2 * time.Minute
-	maxReleaseBinaryBytes  = 64 << 20 // 64 MiB
-	maxChecksumsFileBytes  = 64 << 10 // 64 KiB
-)
+var reValidRepoSlug = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
 
-var (
-	reValidRepoSlug = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
-	reSHA256Hex     = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
-)
-
-// UpdaterConfig configures GitHub Releases checking and atomic self-updating.
 type UpdaterConfig struct {
-	CurrentVersion string
-	Repo           string
-	Mode           string // "auto", "notify", "off"
-	PluginDir      string
-	ExePath        string
-	BaseURL        string
-	GOOS           string
-	GOARCH         string
-	CheckInterval  time.Duration
-	InitialDelay   time.Duration
-	HTTPClient     *http.Client
-	ActiveCount    func() int64
-	OnRestart      func()
+	CurrentVersion, Repo, Mode, PluginDir, ExePath, BaseURL, GOOS, GOARCH string
+	CheckInterval, InitialDelay                                           time.Duration
+	HTTPClient                                                            *http.Client
+	ActiveCount                                                           func() int64
+	OnRestart                                                             func()
 }
 
-// UpdateStatus is exposed via admin status endpoint for diagnostics.
 type UpdateStatus struct {
 	Mode            string `json:"auto_update"`
 	CurrentVersion  string `json:"current_version"`
@@ -65,7 +41,6 @@ type UpdateStatus struct {
 	LastError       string `json:"last_update_error,omitempty"`
 }
 
-// UpdateResult summarizes one check or apply invocation.
 type UpdateResult struct {
 	CurrentVersion  string `json:"current_version"`
 	LatestVersion   string `json:"latest_version,omitempty"`
@@ -75,25 +50,18 @@ type UpdateResult struct {
 	Message         string `json:"message"`
 }
 
-// Updater checks GitHub Releases, verifies SHA256SUMS.txt, atomically replaces the
-// running binary and plugin.json version, and triggers a clean idle restart so
-// Antigravity's Sidecar supervisor (`restart_policy: "always"`) launches the new binary.
 type Updater struct {
-	cfg UpdaterConfig
-
-	opMu    sync.Mutex
-	stateMu sync.RWMutex
-	status  UpdateStatus
-
+	cfg          UpdaterConfig
+	opMu         sync.Mutex
+	stateMu      sync.RWMutex
+	status       UpdateStatus
 	stopCh       chan struct{}
 	stopOnce     sync.Once
 	restartGuard sync.Once
 }
 
-func defaultAutoUpdateMode() string {
-	return normalizeAutoUpdateMode(os.Getenv("AGY_LAN_AUTO_UPDATE"))
-}
-
+func defaultAutoUpdateMode() string      { return normalizeAutoUpdateMode(os.Getenv("AGY_LAN_AUTO_UPDATE")) }
+func cleanVersionString(v string) string { return strings.TrimLeft(strings.TrimSpace(v), "vV") }
 func normalizeAutoUpdateMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "notify", "check", "prompt":
@@ -105,616 +73,267 @@ func normalizeAutoUpdateMode(raw string) string {
 	}
 }
 
-func defaultUpdateRepo() string {
-	if raw := strings.TrimSpace(os.Getenv("AGY_LAN_REPO")); reValidRepoSlug.MatchString(raw) {
-		return raw
-	}
-	return defaultGitHubRepo
-}
-
-func defaultPluginDir() string {
-	if raw := strings.TrimSpace(os.Getenv("AGY_LAN_PLUGIN_DIR")); raw != "" {
-		return raw
-	}
-	home, _ := os.UserHomeDir()
-	if home == "" {
-		return ""
-	}
-	return filepath.Join(home, ".gemini", "config", "plugins", "agy-lan")
-}
-
 func NewUpdater(cfg UpdaterConfig) *Updater {
-	if strings.TrimSpace(cfg.CurrentVersion) == "" {
-		cfg.CurrentVersion = version
-	}
+	cfg.CurrentVersion, cfg.Mode = orStr(cfg.CurrentVersion, version), normalizeAutoUpdateMode(cfg.Mode)
 	if !reValidRepoSlug.MatchString(strings.TrimSpace(cfg.Repo)) {
-		cfg.Repo = defaultUpdateRepo()
+		if cfg.Repo = envOr("AGY_LAN_REPO", "CiaoBye/agy-lan"); !reValidRepoSlug.MatchString(cfg.Repo) {
+			cfg.Repo = "CiaoBye/agy-lan"
+		}
 	}
-	cfg.Mode = normalizeAutoUpdateMode(cfg.Mode)
-	if strings.TrimSpace(cfg.BaseURL) == "" {
-		cfg.BaseURL = defaultGitHubBaseURL
-	}
-	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
-	if strings.TrimSpace(cfg.GOOS) == "" {
-		cfg.GOOS = runtime.GOOS
-	}
-	if strings.TrimSpace(cfg.GOARCH) == "" {
-		cfg.GOARCH = runtime.GOARCH
-	}
+	cfg.BaseURL = strings.TrimRight(orStr(cfg.BaseURL, "https://github.com"), "/")
+	cfg.GOOS, cfg.GOARCH = orStr(cfg.GOOS, runtime.GOOS), orStr(cfg.GOARCH, runtime.GOARCH)
+	cfg.PluginDir = orStr(cfg.PluginDir, envOr("AGY_LAN_PLUGIN_DIR", homeJoin(".gemini", "config", "plugins", "agy-lan")))
 	if cfg.CheckInterval <= 0 {
-		cfg.CheckInterval = defaultUpdateInterval
+		cfg.CheckInterval = 12 * time.Hour
 	}
 	if cfg.InitialDelay <= 0 {
-		cfg.InitialDelay = defaultUpdateDelay
-	}
-	if cfg.PluginDir == "" {
-		cfg.PluginDir = defaultPluginDir()
+		cfg.InitialDelay = 2 * time.Minute
 	}
 	if cfg.ExePath == "" {
 		if exe, err := os.Executable(); err == nil {
-			if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-				cfg.ExePath = resolved
-			} else {
-				cfg.ExePath = exe
+			if res, err := filepath.EvalSymlinks(exe); err == nil {
+				exe = res
 			}
+			cfg.ExePath = exe
 		}
 	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 45 * time.Second}
 	}
-
-	return &Updater{
-		cfg: cfg,
-		status: UpdateStatus{
-			Mode:           cfg.Mode,
-			CurrentVersion: cleanVersionString(cfg.CurrentVersion),
-		},
-		stopCh: make(chan struct{}),
-	}
+	return &Updater{cfg: cfg, status: UpdateStatus{Mode: cfg.Mode, CurrentVersion: cleanVersionString(cfg.CurrentVersion)}, stopCh: make(chan struct{})}
 }
 
-// CleanupOldBinary removes any leftover .old executable from a prior Windows update.
 func (u *Updater) CleanupOldBinary() {
-	if u.cfg.ExePath == "" {
-		return
+	if u.cfg.ExePath != "" {
+		_ = os.Remove(u.cfg.ExePath + ".old")
 	}
-	_ = os.Remove(u.cfg.ExePath + ".old")
 }
-
 func (u *Updater) Status() UpdateStatus {
 	u.stateMu.RLock()
 	defer u.stateMu.RUnlock()
 	return u.status
 }
+func (u *Updater) Stop() { u.stopOnce.Do(func() { close(u.stopCh) }) }
+
+func (u *Updater) waitStop(d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-u.stopCh:
+		return false
+	case <-t.C:
+		return true
+	}
+}
 
 func (u *Updater) Start() {
 	u.CleanupOldBinary()
-	if err := syncPluginSkill(u.cfg.PluginDir); err != nil {
-		log.Printf("[agy-lan] warning: failed to sync plugin SKILL.md: %v", err)
-	}
-	if u.cfg.Mode == "off" {
+	_ = syncPluginSkill(u.cfg.PluginDir)
+	p := filepath.ToSlash(strings.ToLower(u.cfg.ExePath))
+	if u.cfg.Mode == "off" || strings.Contains(strings.ToLower(u.cfg.CurrentVersion), "-dev") || strings.Contains(p, "/go-build") || strings.HasSuffix(p, ".test") || strings.HasSuffix(p, ".test.exe") {
 		return
 	}
-	if isDevBuild(u.cfg.CurrentVersion, u.cfg.ExePath) {
-		log.Printf("[agy-lan] auto-update skipped for dev/temporary binary (%s)", u.cfg.ExePath)
-		return
-	}
-
 	go func() {
-		delayTimer := time.NewTimer(u.cfg.InitialDelay)
-		defer delayTimer.Stop()
-
-		select {
-		case <-u.stopCh:
-			return
-		case <-delayTimer.C:
-			u.runBackgroundCycle()
-		}
-
-		ticker := time.NewTicker(u.cfg.CheckInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-u.stopCh:
-				return
-			case <-ticker.C:
-				u.runBackgroundCycle()
+		for wait := u.cfg.InitialDelay; u.waitStop(wait); wait = u.cfg.CheckInterval {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			if res, err := u.runCheck(ctx, u.cfg.Mode != "notify", false); err == nil {
+				if res.Updated {
+					log.Printf("[agy-lan] updated v%s -> v%s (%s)", res.CurrentVersion, res.LatestVersion, res.Message)
+				} else if u.cfg.Mode == "notify" && res.UpdateAvailable {
+					log.Printf("[agy-lan] new version v%s available (current v%s); run 'agy-lan update'", res.LatestVersion, res.CurrentVersion)
+				}
 			}
+			cancel()
 		}
 	}()
 }
 
-func (u *Updater) Stop() {
-	u.stopOnce.Do(func() { close(u.stopCh) })
-}
-
-func (u *Updater) runBackgroundCycle() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	if u.cfg.Mode == "notify" {
-		res, err := u.CheckOnly(ctx)
-		if err != nil {
-			log.Printf("[agy-lan] update check failed: %v", err)
-			return
-		}
-		if res.UpdateAvailable {
-			log.Printf("[agy-lan] new version v%s available (current v%s); run 'agy-lan update' to upgrade",
-				res.LatestVersion, res.CurrentVersion)
-		}
-		return
-	}
-
-	res, err := u.CheckAndApply(ctx, false)
-	if err != nil {
-		log.Printf("[agy-lan] auto-update failed: %v", err)
-		return
-	}
-	if res.Updated {
-		log.Printf("[agy-lan] updated v%s -> v%s (%s)", res.CurrentVersion, res.LatestVersion, res.Message)
-	}
-}
-
-// CheckOnly queries GitHub Releases without downloading or modifying any files.
 func (u *Updater) CheckOnly(ctx context.Context) (UpdateResult, error) {
-	u.opMu.Lock()
-	defer u.opMu.Unlock()
-	return u.checkLocked(ctx)
+	return u.runCheck(ctx, false, false)
+}
+func (u *Updater) CheckAndApply(ctx context.Context, immediateRestart bool) (UpdateResult, error) {
+	return u.runCheck(ctx, true, immediateRestart)
 }
 
-// CheckAndApply checks for a newer release, verifies SHA256SUMS.txt, replaces the binary
-// and plugin.json version atomically, and schedules a restart (immediate if immediateRestart
-// is true, otherwise once active WebSocket connections reach zero).
-func (u *Updater) CheckAndApply(ctx context.Context, immediateRestart bool) (UpdateResult, error) {
+func (u *Updater) runCheck(ctx context.Context, apply, immediateRestart bool) (res UpdateResult, err error) {
 	u.opMu.Lock()
 	defer u.opMu.Unlock()
-
-	res, err := u.checkLocked(ctx)
-	if err != nil || !res.UpdateAvailable {
+	cur := cleanVersionString(u.cfg.CurrentVersion)
+	res = UpdateResult{CurrentVersion: cur}
+	defer func() {
+		u.stateMu.Lock()
+		u.status.LastCheck, u.status.LastError = time.Now().Format(time.RFC3339), ""
+		if err != nil {
+			u.status.LastError = err.Error()
+		} else {
+			u.status.LatestVersion, u.status.UpdateAvailable = res.LatestVersion, res.UpdateAvailable
+			if res.Updated {
+				u.status.UpdateAvailable, u.status.PendingRestart = false, true
+			}
+		}
+		u.stateMu.Unlock()
+	}()
+	cp := *u.cfg.HTTPClient
+	cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	code, hdr, _, err := httpDoRead(ctx, &cp, http.MethodGet, fmt.Sprintf("%s/%s/releases/latest", u.cfg.BaseURL, u.cfg.Repo), nil, map[string]string{"User-Agent": "agy-lan/" + cur}, 4096)
+	if err != nil {
 		return res, err
 	}
+	if code < 300 || code >= 400 {
+		return res, fmt.Errorf("release check HTTP %d", code)
+	}
+	loc := strings.TrimSpace(hdr.Get("Location"))
+	p, err := url.Parse(loc)
+	if err != nil || !strings.Contains(p.Path, "/releases/tag/") {
+		return res, fmt.Errorf("unexpected release URL: %q", loc)
+	}
+	_, tagRest, _ := strings.Cut(p.Path, "/releases/tag/")
+	tag := strings.Trim(strings.TrimSpace(tagRest), "/")
+	lv, ok := parseSemver(tag, false)
+	if !ok || strings.Contains(tag, "/") {
+		return res, fmt.Errorf("invalid release version tag: %q", tag)
+	}
+	ls := fmt.Sprintf("%d.%d.%d", lv[0], lv[1], lv[2])
+	cv, cok := parseSemver(cur, true)
+	res.LatestVersion, res.UpdateAvailable = ls, cok && (lv[0] > cv[0] || (lv[0] == cv[0] && (lv[1] > cv[1] || (lv[1] == cv[1] && lv[2] > cv[2]))))
+	res.Message = "当前已是最新版本 v" + cur
+	if res.UpdateAvailable {
+		res.Message = "发现新版本 v" + ls + "（当前 v" + cur + "）"
+		if apply {
+			err = u.applyLocked(ctx, &res, immediateRestart)
+		}
+	}
+	return res, err
+}
 
-	assetName, ok := releaseAssetName(u.cfg.GOOS, u.cfg.GOARCH)
-	if !ok {
-		err = fmt.Errorf("unsupported platform for prebuilt release: %s/%s", u.cfg.GOOS, u.cfg.GOARCH)
-		u.recordError(err)
-		return res, err
+func (u *Updater) applyLocked(ctx context.Context, res *UpdateResult, immediateRestart bool) error {
+	assetName := "agy-lan-" + u.cfg.GOOS + "-" + u.cfg.GOARCH
+	if u.cfg.GOOS == "windows" && u.cfg.GOARCH == "amd64" {
+		assetName += ".exe"
+	} else if (u.cfg.GOOS != "darwin" && u.cfg.GOOS != "linux") || (u.cfg.GOARCH != "arm64" && u.cfg.GOARCH != "amd64") {
+		return fmt.Errorf("unsupported platform: %s/%s", u.cfg.GOOS, u.cfg.GOARCH)
 	}
 	if strings.TrimSpace(u.cfg.ExePath) == "" {
-		err = errors.New("cannot resolve current executable path")
-		u.recordError(err)
-		return res, err
+		return errors.New("cannot resolve executable path")
 	}
-
-	tag := "v" + res.LatestVersion
-	sumsURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", u.cfg.BaseURL, u.cfg.Repo, tag)
-	expectedHash, err := u.fetchExpectedSHA256(ctx, sumsURL, assetName)
-	if err != nil {
-		u.recordError(err)
-		return res, err
+	base, ua := fmt.Sprintf("%s/%s/releases/download/v%s", u.cfg.BaseURL, u.cfg.Repo, res.LatestVersion), "agy-lan/"+cleanVersionString(u.cfg.CurrentVersion)
+	code, _, sumRaw, err := httpDoRead(ctx, u.cfg.HTTPClient, http.MethodGet, base+"/SHA256SUMS.txt", nil, map[string]string{"User-Agent": ua}, 64<<10)
+	if err != nil || code != http.StatusOK {
+		return fmt.Errorf("SHA256SUMS.txt failed (status=%d): %v", code, err)
 	}
-
-	binURL := fmt.Sprintf("%s/%s/releases/download/%s/%s", u.cfg.BaseURL, u.cfg.Repo, tag, assetName)
-	tmpPath, err := u.downloadAndVerify(ctx, binURL, expectedHash, filepath.Dir(u.cfg.ExePath))
-	if err != nil {
-		u.recordError(err)
-		return res, err
-	}
-
-	if err := replaceBinary(tmpPath, u.cfg.ExePath, u.cfg.GOOS); err != nil {
-		_ = os.Remove(tmpPath)
-		u.recordError(err)
-		return res, err
-	}
-
-	if err := syncPluginManifestVersion(u.cfg.PluginDir, res.LatestVersion); err != nil {
-		log.Printf("[agy-lan] warning: binary updated to v%s, but failed to sync plugin.json version: %v", res.LatestVersion, err)
-	}
-
-	res.Updated = true
-	u.stateMu.Lock()
-	u.status.LastError = ""
-	u.status.UpdateAvailable = false
-	u.status.PendingRestart = true
-	u.stateMu.Unlock()
-
-	if u.cfg.OnRestart == nil {
-		res.Message = fmt.Sprintf("已更新到 v%s", res.LatestVersion)
-		return res, nil
-	}
-
-	if immediateRestart {
-		res.Restarting = true
-		res.Message = fmt.Sprintf("已更新到 v%s，正在重启服务以生效", res.LatestVersion)
-		u.triggerRestartAfter(300 * time.Millisecond)
-		return res, nil
-	}
-
-	if u.cfg.ActiveCount == nil || u.cfg.ActiveCount() == 0 {
-		res.Restarting = true
-		res.Message = fmt.Sprintf("已静默更新到 v%s，当前无活跃连接，即将重启生效", res.LatestVersion)
-		u.triggerRestartAfter(300 * time.Millisecond)
-		return res, nil
-	}
-
-	res.Message = fmt.Sprintf("已静默更新到 v%s，等待当前手机连接空闲后自动重启生效", res.LatestVersion)
-	u.waitIdleAndRestart()
-	return res, nil
-}
-
-func (u *Updater) checkLocked(ctx context.Context) (UpdateResult, error) {
-	cur := cleanVersionString(u.cfg.CurrentVersion)
-	res := UpdateResult{CurrentVersion: cur}
-
-	tag, err := u.fetchLatestTag(ctx)
-	now := time.Now().Format(time.RFC3339)
-	if err != nil {
-		u.stateMu.Lock()
-		u.status.LastCheck = now
-		u.status.LastError = err.Error()
-		u.stateMu.Unlock()
-		return res, err
-	}
-
-	latestVer, ok := parseReleaseSemver(tag)
-	if !ok {
-		err = fmt.Errorf("invalid release version tag: %q", tag)
-		u.stateMu.Lock()
-		u.status.LastCheck = now
-		u.status.LastError = err.Error()
-		u.stateMu.Unlock()
-		return res, err
-	}
-	latestStr := fmt.Sprintf("%d.%d.%d", latestVer[0], latestVer[1], latestVer[2])
-	res.LatestVersion = latestStr
-
-	curSemver, curOK := parseBaseSemver(cur)
-	available := curOK && compareSemver(latestVer, curSemver) > 0
-	res.UpdateAvailable = available
-	if available {
-		res.Message = fmt.Sprintf("发现新版本 v%s（当前 v%s）", latestStr, cur)
-	} else {
-		res.Message = fmt.Sprintf("当前已是最新版本 v%s", cur)
-	}
-
-	u.stateMu.Lock()
-	u.status.LastCheck = now
-	u.status.LastError = ""
-	u.status.LatestVersion = latestStr
-	u.status.UpdateAvailable = available
-	u.stateMu.Unlock()
-	return res, nil
-}
-
-func (u *Updater) recordError(err error) {
-	if err == nil {
-		return
-	}
-	u.stateMu.Lock()
-	u.status.LastError = err.Error()
-	u.stateMu.Unlock()
-}
-
-func (u *Updater) triggerRestartAfter(delay time.Duration) {
-	u.restartGuard.Do(func() {
-		go func() {
-			t := time.NewTimer(delay)
-			defer t.Stop()
-			select {
-			case <-u.stopCh:
-				return
-			case <-t.C:
-				u.cfg.OnRestart()
+	expected := ""
+	for _, line := range strings.Split(string(sumRaw), "\n") {
+		if f := strings.Fields(line); len(f) >= 2 && f[0][0] != '#' && filepath.Base(strings.TrimPrefix(f[1], "*")) == assetName {
+			if _, herr := hex.DecodeString(f[0]); herr != nil || len(f[0]) != 64 {
+				return fmt.Errorf("invalid sha256 entry for %s", assetName)
 			}
-		}()
-	})
-}
-
-func (u *Updater) waitIdleAndRestart() {
+			expected = strings.ToLower(f[0])
+			break
+		}
+	}
+	if expected == "" {
+		return fmt.Errorf("asset %q not found in SHA256SUMS.txt", assetName)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/"+assetName, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", ua)
+	resp, err := u.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("binary download HTTP %d", resp.StatusCode)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(u.cfg.ExePath), ".agy-lan-update-*")
+	if err != nil {
+		return err
+	}
+	tmpPath, h := tmp.Name(), sha256.New()
+	fail := func(err error) error { _ = os.Remove(tmpPath); return err }
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, (64<<20)+1))
+	if ce := tmp.Close(); err != nil || n == 0 || n > 64<<20 || ce != nil {
+		return fail(fmt.Errorf("binary read failed (%d bytes): %v %v", n, err, ce))
+	}
+	if actual := hex.EncodeToString(h.Sum(nil)); subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) != 1 {
+		return fail(fmt.Errorf("SHA-256 mismatch: expected %s, got %s", expected, actual))
+	}
+	if err := replaceBinary(tmpPath, u.cfg.ExePath, u.cfg.GOOS); err != nil {
+		return fail(err)
+	}
+	if mp := filepath.Join(u.cfg.PluginDir, "plugin.json"); strings.TrimSpace(u.cfg.PluginDir) != "" && strings.TrimSpace(res.LatestVersion) != "" {
+		var doc map[string]any
+		if readJSONFile(mp, &doc) == nil {
+			doc["version"] = cleanVersionString(res.LatestVersion)
+			_ = writeJSONFile(mp, doc, 0o644)
+		}
+	}
+	res.Updated = true
+	if u.cfg.OnRestart == nil {
+		res.Message = "已更新到 v" + res.LatestVersion
+		return nil
+	}
+	interval := 300 * time.Millisecond
+	if immediateRestart {
+		res.Restarting, res.Message = true, "已更新到 v"+res.LatestVersion+"，正在重启服务以生效"
+	} else if u.cfg.ActiveCount == nil || u.cfg.ActiveCount() == 0 {
+		res.Restarting, res.Message = true, "已静默更新到 v"+res.LatestVersion+"，当前无活跃连接，即将重启生效"
+	} else {
+		interval, res.Message = 5*time.Second, "已静默更新到 v"+res.LatestVersion+"，等待当前手机连接空闲后自动重启生效"
+	}
+	waitIdle := !res.Restarting
 	u.restartGuard.Do(func() {
 		go func() {
-			ticker := time.NewTicker(5 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-u.stopCh:
+			for u.waitStop(interval) {
+				if !waitIdle || u.cfg.ActiveCount == nil || u.cfg.ActiveCount() == 0 {
+					u.cfg.OnRestart()
 					return
-				case <-ticker.C:
-					if u.cfg.ActiveCount == nil || u.cfg.ActiveCount() == 0 {
-						log.Printf("[agy-lan] no active WebSocket connections; restarting to activate update")
-						u.cfg.OnRestart()
-						return
-					}
 				}
 			}
 		}()
 	})
-}
-
-func (u *Updater) noRedirectClient() *http.Client {
-	cp := *u.cfg.HTTPClient
-	cp.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	return &cp
-}
-
-// fetchLatestTag resolves the latest GitHub Release tag via the 302 redirect on
-// /<repo>/releases/latest so background checks never hit the GitHub REST API rate limit.
-func (u *Updater) fetchLatestTag(ctx context.Context) (string, error) {
-	latestURL := fmt.Sprintf("%s/%s/releases/latest", u.cfg.BaseURL, u.cfg.Repo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", "agy-lan/"+cleanVersionString(u.cfg.CurrentVersion))
-	req.Header.Set("Accept", "text/html,application/xhtml+xml")
-
-	resp, err := u.noRedirectClient().Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		loc := strings.TrimSpace(resp.Header.Get("Location"))
-		if tag, ok := extractTagFromReleaseURL(loc); ok {
-			return tag, nil
-		}
-		return "", fmt.Errorf("unexpected redirect location: %q", loc)
-	}
-	if resp.StatusCode == http.StatusOK {
-		if tag, ok := extractTagFromReleaseURL(resp.Request.URL.String()); ok {
-			return tag, nil
-		}
-	}
-	return "", fmt.Errorf("release check HTTP %d", resp.StatusCode)
-}
-
-func extractTagFromReleaseURL(raw string) (string, bool) {
-	if raw == "" {
-		return "", false
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return "", false
-	}
-	const marker = "/releases/tag/"
-	idx := strings.Index(parsed.Path, marker)
-	if idx < 0 {
-		return "", false
-	}
-	tag := strings.Trim(strings.TrimSpace(parsed.Path[idx+len(marker):]), "/")
-	if tag == "" || strings.Contains(tag, "/") {
-		return "", false
-	}
-	return tag, true
-}
-
-func (u *Updater) fetchExpectedSHA256(ctx context.Context, sumsURL, assetName string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", "agy-lan/"+cleanVersionString(u.cfg.CurrentVersion))
-
-	resp, err := u.cfg.HTTPClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("download SHA256SUMS.txt failed: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("SHA256SUMS.txt HTTP %d", resp.StatusCode)
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumsFileBytes))
-	if err != nil {
-		return "", err
-	}
-	hash, ok := parseSHA256Sums(string(raw), assetName)
-	if !ok {
-		return "", fmt.Errorf("asset %q not found in SHA256SUMS.txt", assetName)
-	}
-	return hash, nil
-}
-
-func parseSHA256Sums(content, assetName string) (string, bool) {
-	sc := bufio.NewScanner(strings.NewReader(content))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		sum := fields[0]
-		name := strings.TrimPrefix(fields[1], "*")
-		if filepath.Base(name) != assetName {
-			continue
-		}
-		if !reSHA256Hex.MatchString(sum) {
-			return "", false
-		}
-		return strings.ToLower(sum), true
-	}
-	return "", false
-}
-
-func (u *Updater) downloadAndVerify(ctx context.Context, binURL, expectedSHA256, destDir string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, binURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", "agy-lan/"+cleanVersionString(u.cfg.CurrentVersion))
-
-	resp, err := u.cfg.HTTPClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("download binary failed: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("binary download HTTP %d", resp.StatusCode)
-	}
-
-	tmpFile, err := os.CreateTemp(destDir, ".agy-lan-update-*")
-	if err != nil {
-		return "", fmt.Errorf("create temp file in %s failed: %w", destDir, err)
-	}
-	tmpPath := tmpFile.Name()
-	cleanup := func() {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-	}
-
-	hasher := sha256.New()
-	written, err := io.Copy(io.MultiWriter(tmpFile, hasher), io.LimitReader(resp.Body, maxReleaseBinaryBytes+1))
-	if err != nil {
-		cleanup()
-		return "", fmt.Errorf("read binary failed: %w", err)
-	}
-	if written == 0 || written > maxReleaseBinaryBytes {
-		cleanup()
-		return "", fmt.Errorf("unexpected binary size: %d bytes", written)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-
-	actual := strings.ToLower(hex.EncodeToString(hasher.Sum(nil)))
-	if subtle.ConstantTimeCompare([]byte(actual), []byte(strings.ToLower(expectedSHA256))) != 1 {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("SHA-256 mismatch: expected %s, got %s", expectedSHA256, actual)
-	}
-	return tmpPath, nil
+	return nil
 }
 
 func replaceBinary(tmpPath, exePath, goos string) error {
-	if goos == "windows" {
-		oldPath := exePath + ".old"
-		_ = os.Remove(oldPath)
-		if _, err := os.Stat(exePath); err == nil {
-			if err := os.Rename(exePath, oldPath); err != nil {
-				return fmt.Errorf("rename current exe failed: %w", err)
-			}
+	if goos != "windows" {
+		if err := os.Chmod(tmpPath, 0o755); err != nil {
+			return err
 		}
-		if err := os.Rename(tmpPath, exePath); err != nil {
-			_ = os.Rename(oldPath, exePath)
-			return fmt.Errorf("install new exe failed: %w", err)
-		}
-		return nil
+		return os.Rename(tmpPath, exePath)
 	}
-
-	if err := os.Chmod(tmpPath, 0o755); err != nil {
-		return fmt.Errorf("chmod new binary failed: %w", err)
+	oldPath := exePath + ".old"
+	_ = os.Remove(oldPath)
+	if err := os.Rename(exePath, oldPath); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	if err := os.Rename(tmpPath, exePath); err != nil {
-		return fmt.Errorf("replace binary failed: %w", err)
+		_ = os.Rename(oldPath, exePath)
+		return err
 	}
 	return nil
 }
 
-func syncPluginManifestVersion(pluginDir, newVersion string) error {
-	if strings.TrimSpace(pluginDir) == "" || strings.TrimSpace(newVersion) == "" {
-		return nil
-	}
-	manifestPath := filepath.Join(pluginDir, "plugin.json")
-	raw, err := os.ReadFile(manifestPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return err
-	}
-	doc["version"] = cleanVersionString(newVersion)
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := manifestPath + ".tmp"
-	if err := os.WriteFile(tmp, append(out, '\n'), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, manifestPath)
-}
-
-func releaseAssetName(goos, goarch string) (string, bool) {
-	switch goos {
-	case "darwin", "linux":
-		if goarch == "arm64" || goarch == "amd64" {
-			return fmt.Sprintf("agy-lan-%s-%s", goos, goarch), true
-		}
-	case "windows":
-		if goarch == "amd64" {
-			return "agy-lan-windows-amd64.exe", true
-		}
-	}
-	return "", false
-}
-
-func cleanVersionString(v string) string {
-	return strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(v), "v"), "V")
-}
-
-// parseReleaseSemver strictly parses stable release tags (no prerelease/build suffixes).
-func parseReleaseSemver(raw string) ([3]int, bool) {
+func parseSemver(raw string, allowSuffix bool) (out [3]int, _ bool) {
 	s := cleanVersionString(raw)
-	if s == "" || strings.ContainsAny(s, "-+") {
-		return [3]int{}, false
+	if i := strings.IndexAny(s, "-+"); i >= 0 {
+		if !allowSuffix {
+			return out, false
+		}
+		s = s[:i]
 	}
-	return parseThreePartSemver(s)
-}
-
-// parseBaseSemver parses the numeric MAJOR.MINOR.PATCH prefix (allowing local -dev suffixes).
-func parseBaseSemver(raw string) ([3]int, bool) {
-	s := cleanVersionString(raw)
-	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
-		s = s[:idx]
-	}
-	return parseThreePartSemver(s)
-}
-
-func parseThreePartSemver(s string) ([3]int, bool) {
-	parts := strings.Split(s, ".")
-	if len(parts) != 3 {
-		return [3]int{}, false
-	}
-	var out [3]int
-	for i := 0; i < 3; i++ {
-		if parts[i] == "" {
+	for i := range out {
+		seg, rest, ok := strings.Cut(s, ".")
+		if (i < 2 && !ok) || (i == 2 && ok) || seg == "" {
 			return [3]int{}, false
 		}
-		n, err := strconv.Atoi(parts[i])
+		n, err := strconv.Atoi(seg)
 		if err != nil || n < 0 {
 			return [3]int{}, false
 		}
-		out[i] = n
+		out[i], s = n, rest
 	}
 	return out, true
-}
-
-func compareSemver(a, b [3]int) int {
-	for i := 0; i < 3; i++ {
-		if a[i] > b[i] {
-			return 1
-		}
-		if a[i] < b[i] {
-			return -1
-		}
-	}
-	return 0
-}
-
-func isDevBuild(ver, exePath string) bool {
-	if strings.Contains(strings.ToLower(ver), "-dev") {
-		return true
-	}
-	p := filepath.ToSlash(strings.ToLower(exePath))
-	return strings.Contains(p, "/go-build") || strings.HasSuffix(p, ".test") || strings.HasSuffix(p, ".test.exe")
 }

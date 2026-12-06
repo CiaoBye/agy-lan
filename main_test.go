@@ -263,6 +263,32 @@ func TestTransformOfficialHTML(t *testing.T) {
 	if pngRec.Code != http.StatusOK || pngRec.Header().Get("Content-Type") != "image/png" || pngRec.Body.Len() < 1000 {
 		t.Fatalf("unexpected apple-touch-icon.png response: code=%d ct=%s len=%d", pngRec.Code, pngRec.Header().Get("Content-Type"), pngRec.Body.Len())
 	}
+
+	// Verify iOS PWA standalone isolation, viewport-fit=cover injection/dedup, and focusout reset
+	for _, want := range []string{
+		"@media (display-mode: standalone)",
+		"@supports (-webkit-touch-callout: none)",
+		"100lvh !important",
+		`#root, #root .h-\[100dvh\]`,
+		`.pb-4:has([data-testid="agent-input-box"][style*="safe-area-inset-bottom"])`,
+		`max(12px, calc(env(safe-area-inset-bottom) - 6px))`,
+		`focusout`,
+		`scrollTo(0,0)`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("transformed HTML missing PWA/iOS adaptation fragment %q", want)
+		}
+	}
+	vpMissing := `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body></body></html>`
+	outVP := string(transformOfficialHTML(vpMissing, "", "", ""))
+	if !strings.Contains(outVP, `content="width=device-width,initial-scale=1, viewport-fit=cover"`) {
+		t.Fatalf("expected viewport-fit=cover to be appended, got %s", outVP)
+	}
+	vpPresent := `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"></head><body></body></html>`
+	outCovered := string(transformOfficialHTML(vpPresent, "", "", ""))
+	if strings.Count(outCovered, "viewport-fit") != 1 {
+		t.Fatalf("expected existing viewport-fit not to be duplicated, got %s", outCovered)
+	}
 }
 
 func TestUpdaterCheckVerifyAndReplace(t *testing.T) {
@@ -461,8 +487,8 @@ func TestUsageMonitorHostI18nAutoAndHotReload(t *testing.T) {
 		t.Fatalf("expected usage-monitor light bundle, got source=%s locale=%s depth=%s exact=%d pat=%d",
 			b2.source, b2.locale, b2.depth, b2.dictCount, b2.patternCount)
 	}
-	if !strings.Contains(string(b2.rawBytes), `"Run":"运行"`) {
-		t.Fatalf("light translation missing in usage-monitor bundle")
+	if !strings.Contains(string(b2.rawBytes), `"Run":"运行"`) || !strings.Contains(string(b2.rawBytes), `"source":"^(\\d+) files changed$"`) || !strings.Contains(string(b2.rawBytes), `"replace":"已更改 $1 个文件"`) {
+		t.Fatalf("light translation or lowercase pattern payload missing in usage-monitor bundle")
 	}
 
 	// 3. Switch depth to deep -> hot-reloads with deep exact + pattern

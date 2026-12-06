@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -15,7 +14,10 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,129 +27,237 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-var (
-	reAppCSRF        = regexp.MustCompile(`"csrfToken":"[^"]*"`)
-	rePreconnect     = regexp.MustCompile(`(?s)<link\s+rel="preconnect"\s+href="https?://(?:fonts\.|[a-z0-9-]+\.)?(?:gstatic|googleapis)\.com[^"]*"\s*(?:crossorigin)?\s*/?>\s*`)
-	reUpstreamIcon   = regexp.MustCompile(`(?is)<link\b(?:[^>"']|"[^"]*"|'[^']*')*\brel=["'](?:shortcut\s+)?icon["'](?:[^>"']|"[^"]*"|'[^']*')*>\s*`)
-	reAppleTouchIcon = regexp.MustCompile(`(?is)<link\b(?:[^>"']|"[^"]*"|'[^']*')*\brel=["']apple-touch-icon(?:-precomposed)?["'](?:[^>"']|"[^"]*"|'[^']*')*>\s*`)
-	reGoogleFonts    = regexp.MustCompile(`@import\s+url\(\s*(?:'https://fonts\.googleapis\.com/[^'\r\n]*'|"https://fonts\.googleapis\.com/[^"\r\n]*"|https://fonts\.googleapis\.com/[^)\s\r\n]*)\s*\)\s*;?`)
-	reValidRPCPath   = regexp.MustCompile(`^/exa\.language_server_pb\.[A-Za-z0-9_.]+/[A-Za-z0-9_]+$`)
-	staticCachePath = map[string]bool{
-		"/main.js":              true,
-		"/jetbox.css":           true,
-		"/compiled_tailwind.css": true,
-		"/prism_bundle.js":      true,
-		"/diff_worker.js":       true,
-		"/audio_processor.js":   true,
-		"/icon.png":             true,
-	}
-)
-
-type cachedAsset struct {
-	contentType string
-	etag        string
-	gzipBody    []byte
+type Upstream struct {
+	PID       int    `json:"pid"`
+	Port      int    `json:"port"`
+	CSRFToken string `json:"-"`
+	Version   string `json:"version,omitempty"`
+	Source    string `json:"source,omitempty"`
 }
 
-// Proxy serves the official Antigravity Web UI over LAN with codex-theme live i18n,
-// gzip asset caching, WebSocket relay, and single-WS streaming RPC multiplexing.
-type Proxy struct {
-	disc  *Discoverer
-	codex *CodexI18n
+func (u *Upstream) BaseURL() string { return fmt.Sprintf("https://127.0.0.1:%d", u.Port) }
 
+type Discoverer struct {
+	daemonDirs []string
+	client     *http.Client
+	onChange   func(*Upstream)
+	cur        atomic.Pointer[Upstream]
+	scanMu     sync.Mutex
+	stopCh     chan struct{}
+	once       sync.Once
+}
+
+var (
+	insecureTLSConfig = &tls.Config{InsecureSkipVerify: true}
+	hdrNoCacheRev     = []string{"no-cache, no-store, must-revalidate"}
+	reGoogleFonts     = regexp.MustCompile(`@import\s+url\(\s*(?:'https://fonts\.googleapis\.com/[^'\r\n]*'|"https://fonts\.googleapis\.com/[^"\r\n]*"|https://fonts\.googleapis\.com/[^)\s\r\n]*)\s*\)\s*;?`)
+	reValidRPCPath    = regexp.MustCompile(`^/exa\.language_server_pb\.[A-Za-z0-9_.]+/[A-Za-z0-9_]+$`)
+	staticCachePath   = map[string]bool{"/main.js": true, "/jetbox.css": true, "/compiled_tailwind.css": true, "/prism_bundle.js": true, "/diff_worker.js": true, "/audio_processor.js": true, "/icon.png": true}
+	muxBufPool        = sync.Pool{New: func() any { return make([]byte, 32*1024) }}
+)
+
+func newLoopbackTransport(maxIdle, maxPerHost int, idle time.Duration) *http.Transport {
+	return &http.Transport{TLSClientConfig: insecureTLSConfig, ForceAttemptHTTP2: true, MaxIdleConns: maxIdle, MaxIdleConnsPerHost: maxPerHost, IdleConnTimeout: idle, DisableCompression: true}
+}
+
+func NewDiscoverer(onChange func(*Upstream)) *Discoverer {
+	var dirs []string
+	for _, d := range []string{envOr("AGY_LAN_DAEMON_DIR", ""), homeJoin(".gemini", "antigravity", "daemon"), homeJoin(".gemini", "antigravity-cli", "daemon")} {
+		if d != "" {
+			dirs = append(dirs, d)
+		}
+	}
+	return &Discoverer{daemonDirs: dirs, onChange: onChange, stopCh: make(chan struct{}), client: &http.Client{Timeout: 2 * time.Second, Transport: newLoopbackTransport(16, 8, 60*time.Second)}}
+}
+
+func (d *Discoverer) Current() *Upstream { return d.cur.Load() }
+func (d *Discoverer) Stop()              { d.once.Do(func() { close(d.stopCh) }) }
+
+func (d *Discoverer) Start(interval time.Duration) {
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	d.Scan()
+	go func() {
+		for t := time.NewTicker(interval); ; {
+			select {
+			case <-d.stopCh:
+				t.Stop()
+				return
+			case <-t.C:
+				d.Scan()
+			}
+		}
+	}()
+}
+
+func (d *Discoverer) Scan() *Upstream {
+	d.scanMu.Lock()
+	defer d.scanMu.Unlock()
+	type cand struct {
+		path, name string
+		rank       int
+		modTime    time.Time
+	}
+	var cands []cand
+	for rank, dir := range d.daemonDirs {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if n := e.Name(); strings.HasSuffix(n, ".json") && (strings.HasPrefix(n, "hub_") || strings.HasPrefix(n, "ls_")) {
+				p := filepath.Join(dir, n)
+				if info, err := os.Stat(p); err == nil && !info.IsDir() {
+					cands = append(cands, cand{p, n, rank, info.ModTime()})
+				}
+			}
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		a, b := cands[i], cands[j]
+		ah, bh := a.name[0] == 'h', b.name[0] == 'h'
+		return a.rank < b.rank || (a.rank == b.rank && ((ah && !bh) || (ah == bh && a.modTime.After(b.modTime))))
+	})
+	for _, c := range cands {
+		var df struct {
+			PID, HTTPSPort       int
+			LSVersion, CSRFToken string
+		}
+		if readJSONFile(c.path, &df) == nil && df.HTTPSPort > 0 && df.HTTPSPort <= 65535 && d.verifyInstance(df.HTTPSPort, df.CSRFToken) {
+			up := &Upstream{PID: df.PID, Port: df.HTTPSPort, CSRFToken: df.CSRFToken, Version: df.LSVersion, Source: c.name}
+			d.setCurrent(up)
+			return up
+		}
+	}
+	if curr := d.cur.Load(); curr != nil && d.verifyInstance(curr.Port, curr.CSRFToken) {
+		return curr
+	}
+	d.setCurrent(nil)
+	return nil
+}
+
+func (d *Discoverer) setCurrent(next *Upstream) {
+	if prev := d.cur.Load(); (prev == nil) == (next == nil) && (prev == nil || (prev.Port == next.Port && prev.CSRFToken == next.CSRFToken && prev.PID == next.PID)) {
+		return
+	}
+	d.cur.Store(next)
+	if next != nil {
+		log.Printf("[agy-lan] connected to Antigravity %s (pid=%d port=%d)", next.Version, next.PID, next.Port)
+	} else {
+		log.Printf("[agy-lan] waiting for Antigravity desktop instance...")
+	}
+	if d.onChange != nil {
+		d.onChange(next)
+	}
+}
+
+func (d *Discoverer) verifyInstance(port int, token string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	okCh := make(chan bool, 2)
+	probe := func(method, u string, body io.Reader, hdrs map[string]string, marker []byte) {
+		code, _, data, err := httpDoRead(ctx, d.client, method, u, body, hdrs, 4096)
+		okCh <- err == nil && code == http.StatusOK && (len(marker) == 0 || bytes.Contains(data, marker))
+	}
+	go probe(http.MethodPost, fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetStatus", port), bytes.NewBufferString("{}"), map[string]string{"Content-Type": "application/json", "Connect-Protocol-Version": "1", "x-codeium-csrf-token": token}, nil)
+	go probe(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/", port), nil, nil, []byte("__APP_CONFIG__"))
+	return <-okCh && <-okCh
+}
+
+type cachedAsset struct {
+	ct, etag, rawLen, gzLen []string
+	raw, gz                 []byte
+}
+type indexCacheEntry struct {
+	port                      int
+	token                     string
+	bundle                    *i18nBundle
+	rawHTML, gzipHTML         []byte
+	rawLen, gzLen, csrfCookie []string
+}
+type rpCache struct {
+	port  int
+	token string
+	rp    *httputil.ReverseProxy
+}
+type Proxy struct {
+	disc       *Discoverer
+	codex      *CodexI18n
 	transport  *http.Transport
 	httpClient *http.Client
+	muxClient  *http.Client
 	wsUpgrader websocket.Upgrader
+	wsDialer   websocket.Dialer
 	activeWS   atomic.Int64
-
-	cacheMu     sync.RWMutex
-	cachePort   int
-	cacheToken  string
-	assets      map[string]*cachedAsset
-	indexKey    string
-	indexHTML   []byte
+	indexPtr   atomic.Pointer[indexCacheEntry]
+	rpPtr      atomic.Pointer[rpCache]
+	cacheMu    sync.RWMutex
+	cachePort  int
+	cacheToken string
+	assets     map[string]*cachedAsset
+	inflight   map[string]chan struct{}
 }
 
 func NewProxy(disc *Discoverer, codex *CodexI18n) *Proxy {
-	tr := &http.Transport{
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
-		MaxIdleConns:        64,
-		MaxIdleConnsPerHost: 32,
-		IdleConnTimeout:     90 * time.Second,
-		DisableCompression:  true,
-	}
+	tr := newLoopbackTransport(64, 32, 90*time.Second)
 	return &Proxy{
-		disc:       disc,
-		codex:      codex,
-		transport:  tr,
-		httpClient: &http.Client{Transport: tr, Timeout: 20 * time.Second},
-		wsUpgrader: websocket.Upgrader{
-			ReadBufferSize:    8192,
-			WriteBufferSize:   8192,
-			EnableCompression: true,
-			CheckOrigin: func(r *http.Request) bool {
-				return isSameOrigin(r)
-			},
-		},
-		assets: make(map[string]*cachedAsset),
+		disc: disc, codex: codex, transport: tr, httpClient: &http.Client{Transport: tr, Timeout: 20 * time.Second}, muxClient: &http.Client{Transport: tr},
+		wsUpgrader: websocket.Upgrader{ReadBufferSize: 8192, WriteBufferSize: 8192, EnableCompression: true, CheckOrigin: isSameOrigin},
+		wsDialer:   websocket.Dialer{TLSClientConfig: insecureTLSConfig, HandshakeTimeout: 10 * time.Second, EnableCompression: true},
+		assets:     make(map[string]*cachedAsset), inflight: make(map[string]chan struct{}),
 	}
 }
 
-func (p *Proxy) ActiveWS() int64 {
-	return p.activeWS.Load()
-}
+func (p *Proxy) ActiveWS() int64 { return p.activeWS.Load() }
 
 func (p *Proxy) OnUpstreamChange(u *Upstream) {
+	p.indexPtr.Store(nil)
+	p.rpPtr.Store(nil)
 	p.cacheMu.Lock()
-	p.cachePort = 0
-	p.cacheToken = ""
-	p.assets = make(map[string]*cachedAsset)
-	p.indexKey = ""
-	p.indexHTML = nil
+	p.cachePort, p.cacheToken, p.assets = 0, "", make(map[string]*cachedAsset)
 	p.cacheMu.Unlock()
-
-	if u != nil {
-		go p.prewarmMainJS(u)
+	if u != nil && u.Port > 0 {
+		go p.codex.Bundle()
+		for path := range staticCachePath {
+			go p.fetchAndCacheAsset(context.Background(), u, path)
+		}
 	}
 }
 
-func (p *Proxy) prewarmMainJS(u *Upstream) {
-	if u == nil || u.Port <= 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if _, err := p.fetchAndCacheAsset(ctx, u, "/main.js"); err == nil {
-		log.Printf("[agy-lan] pre-warmed /main.js gzip cache")
+func setUpstreamHeaders(h http.Header, u *Upstream) {
+	h.Set("Origin", u.BaseURL())
+	if u.CSRFToken != "" {
+		h.Set("x-codeium-csrf-token", u.CSRFToken)
+		h.Set("Cookie", "csrfToken="+u.CSRFToken)
 	}
 }
 
 func (p *Proxy) getUpstream() *Upstream {
-	u := p.disc.Current()
-	if u != nil {
+	if u := p.disc.Current(); u != nil {
 		return u
 	}
 	return p.disc.Scan()
 }
 
-func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	path := r.URL.Path
+func (p *Proxy) upGet(ctx context.Context, u *Upstream, path string, limit int64) (int, http.Header, []byte, error) {
+	var hdrs map[string]string
+	if u.CSRFToken != "" {
+		hdrs = map[string]string{"x-codeium-csrf-token": u.CSRFToken}
+	}
+	return httpDoRead(ctx, p.httpClient, http.MethodGet, u.BaseURL()+path, nil, hdrs, limit)
+}
 
-	if path == "/__agy_lan/rpc-mux" {
+func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/__agy_lan/rpc-mux":
 		p.handleRPCMux(w, r)
 		return
-	}
-
-	if path == "/onboarding" {
+	case "/onboarding":
 		http.Redirect(w, r, "/", http.StatusTemporaryRedirect)
 		return
 	}
-
 	u := p.getUpstream()
 	if u == nil {
-		if r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/html") {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodGet && strings.Contains(firstHeader(r, "Accept"), "text/html") {
+			w.Header()["Content-Type"], w.Header()["Cache-Control"] = hdrHTML, hdrNoStore
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(waitingSplashHTML))
 			return
@@ -155,252 +265,47 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Antigravity desktop instance not connected", http.StatusServiceUnavailable)
 		return
 	}
-
-	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+	if strings.EqualFold(firstHeader(r, "Upgrade"), "websocket") {
 		p.relayWebSocket(w, r, u)
 		return
 	}
-
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		if path == "/" || (strings.Contains(r.Header.Get("Accept"), "text/html") &&
-			!strings.HasPrefix(path, "/exa.") && !strings.HasPrefix(path, "/symbols-icons/") && !staticCachePath[path]) {
+	if path := r.URL.Path; r.Method == http.MethodGet || r.Method == http.MethodHead {
+		if staticCachePath[path] || strings.HasPrefix(path, "/symbols-icons/") {
+			a, err := p.fetchAndCacheAsset(r.Context(), u, path)
+			if err != nil {
+				http.Error(w, "asset fetch error: "+err.Error(), http.StatusBadGateway)
+				return
+			}
+			cc := hdrCacheDay
+			if path == "/main.js" {
+				cc = hdrNoCache
+			}
+			serveCachedResponse(w, r, a.ct, cc, a.etag, a.gz, a.raw, a.gzLen, a.rawLen)
+			return
+		}
+		if path == "/" || (strings.Contains(firstHeader(r, "Accept"), "text/html") && !strings.HasPrefix(path, "/exa.")) {
 			p.serveIndex(w, r, u)
 			return
 		}
-		if staticCachePath[path] || strings.HasPrefix(path, "/symbols-icons/") {
-			p.serveStaticAsset(w, r, u, path)
-			return
-		}
 	}
-
-	p.reverseProxyHTTP(w, r, u)
+	p.getReverseProxy(u).ServeHTTP(w, r)
 }
 
-func (p *Proxy) serveIndex(w http.ResponseWriter, r *http.Request, u *Upstream) {
-	cb := p.codex.Bundle()
-	codexTag := strings.Trim(strings.TrimPrefix(cb.etag, "W/"), `"`)
-	wantKey := fmt.Sprintf("%d|%s|%s|%s", u.Port, u.CSRFToken, codexTag, cb.locale)
-
-	p.cacheMu.RLock()
-	if p.indexKey == wantKey && len(p.indexHTML) > 0 {
-		htmlBytes := p.indexHTML
-		p.cacheMu.RUnlock()
-		p.writeIndexResponse(w, r, u.CSRFToken, htmlBytes)
-		return
+func (p *Proxy) getReverseProxy(u *Upstream) *httputil.ReverseProxy {
+	if cur := p.rpPtr.Load(); cur != nil && cur.port == u.Port && cur.token == u.CSRFToken {
+		return cur.rp
 	}
-	p.cacheMu.RUnlock()
-
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u.BaseURL()+"/", nil)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if u.CSRFToken != "" {
-		req.Header.Set("x-codeium-csrf-token", u.CSRFToken)
-	}
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		go p.disc.Scan()
-		http.Error(w, "upstream error: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	htmlBytes := transformOfficialHTML(string(body), u.CSRFToken, codexTag, cb.locale)
-	p.cacheMu.Lock()
-	p.indexKey = wantKey
-	p.indexHTML = htmlBytes
-	p.cacheMu.Unlock()
-
-	p.writeIndexResponse(w, r, u.CSRFToken, htmlBytes)
-}
-
-func (p *Proxy) writeIndexResponse(w http.ResponseWriter, r *http.Request, csrfToken string, htmlBytes []byte) {
-	if csrfToken != "" {
-		http.SetCookie(w, &http.Cookie{
-			Name:     "csrfToken",
-			Value:    csrfToken,
-			Path:     "/",
-			SameSite: http.SameSiteLaxMode,
-		})
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-	w.Header().Set("Content-Length", strconv.Itoa(len(htmlBytes)))
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(htmlBytes)
-	}
-}
-
-func transformOfficialHTML(htmlStr, csrfToken, codexTag, htmlLang string) []byte {
-	if csrfToken != "" {
-		htmlStr = reAppCSRF.ReplaceAllString(htmlStr, fmt.Sprintf(`"csrfToken":%q`, csrfToken))
-	}
-	if strings.TrimSpace(htmlLang) != "" {
-		htmlStr = strings.Replace(htmlStr, `<html lang="en">`, fmt.Sprintf(`<html lang=%q>`, htmlLang), 1)
-	}
-	htmlStr = rePreconnect.ReplaceAllString(htmlStr, "")
-	htmlStr = reUpstreamIcon.ReplaceAllString(htmlStr, "")
-	htmlStr = reAppleTouchIcon.ReplaceAllString(htmlStr, "")
-
-	inject := fmt.Sprintf(`    <link rel="icon" type="image/svg+xml" href="/__agy_lan/favicon.svg" sizes="any" />
-    <link rel="icon" type="image/png" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" />
-    <link rel="apple-touch-icon" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="Antigravity" />
-    <style>html, body { touch-action: manipulation; }</style>
-    <script>%s</script>
-    <script src="/__agy_lan/codex-i18n.js?v=%s" defer></script>
-`, injectedBootstrapJS, codexTag)
-
-	if strings.Contains(htmlStr, "</head>") {
-		htmlStr = strings.Replace(htmlStr, "</head>", inject+"</head>", 1)
-	} else {
-		htmlStr = inject + htmlStr
-	}
-	return []byte(htmlStr)
-}
-
-func (p *Proxy) serveStaticAsset(w http.ResponseWriter, r *http.Request, u *Upstream, path string) {
-	asset, err := p.fetchAndCacheAsset(r.Context(), u, path)
-	if err != nil {
-		http.Error(w, "asset fetch error: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	cc := "public, max-age=86400"
-	if path == "/main.js" {
-		cc = "no-cache"
-	}
-	if inm := r.Header.Get("If-None-Match"); inm != "" && inm == asset.etag {
-		w.Header().Set("ETag", asset.etag)
-		w.Header().Set("Cache-Control", cc)
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-
-	w.Header().Set("Content-Type", asset.contentType)
-	w.Header().Set("ETag", asset.etag)
-	w.Header().Set("Cache-Control", cc)
-	w.Header().Set("Vary", "Accept-Encoding")
-
-	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("Content-Length", strconv.Itoa(len(asset.gzipBody)))
-		w.WriteHeader(http.StatusOK)
-		if r.Method != http.MethodHead {
-			_, _ = w.Write(asset.gzipBody)
-		}
-		return
-	}
-
-	// Rare fallback for clients without gzip: decompress on the fly so we never keep both copies in RAM.
-	gr, err := gzip.NewReader(bytes.NewReader(asset.gzipBody))
-	if err != nil {
-		http.Error(w, "gunzip error", http.StatusInternalServerError)
-		return
-	}
-	defer gr.Close()
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = io.Copy(w, gr)
-	}
-}
-
-func (p *Proxy) fetchAndCacheAsset(ctx context.Context, u *Upstream, path string) (*cachedAsset, error) {
-	p.cacheMu.RLock()
-	if p.cachePort == u.Port && p.cacheToken == u.CSRFToken {
-		if a := p.assets[path]; a != nil {
-			p.cacheMu.RUnlock()
-			return a, nil
-		}
-	}
-	p.cacheMu.RUnlock()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.BaseURL()+path, nil)
-	if err != nil {
-		return nil, err
-	}
-	if u.CSRFToken != "" {
-		req.Header.Set("x-codeium-csrf-token", u.CSRFToken)
-	}
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("upstream status %d", resp.StatusCode)
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 48<<20))
-	if err != nil {
-		return nil, err
-	}
-	if strings.HasSuffix(path, ".css") || path == "/main.js" {
-		raw = reGoogleFonts.ReplaceAll(raw, nil)
-	}
-
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		switch {
-		case strings.HasSuffix(path, ".js"):
-			ct = "application/javascript; charset=utf-8"
-		case strings.HasSuffix(path, ".css"):
-			ct = "text/css; charset=utf-8"
-		default:
-			ct = "application/octet-stream"
-		}
-	}
-
-	sum := sha256.Sum256(raw)
-	var gz bytes.Buffer
-	gw, _ := gzip.NewWriterLevel(&gz, gzip.BestSpeed)
-	_, _ = gw.Write(raw)
-	_ = gw.Close()
-
-	asset := &cachedAsset{
-		contentType: ct,
-		etag:        fmt.Sprintf(`W/"%s"`, hex.EncodeToString(sum[:8])),
-		gzipBody:    gz.Bytes(),
-	}
-
-	p.cacheMu.Lock()
-	if p.cachePort != u.Port || p.cacheToken != u.CSRFToken {
-		p.cachePort = u.Port
-		p.cacheToken = u.CSRFToken
-		p.assets = make(map[string]*cachedAsset)
-	}
-	if len(p.assets) < 128 {
-		p.assets[path] = asset
-	}
-	p.cacheMu.Unlock()
-	return asset, nil
-}
-
-func (p *Proxy) reverseProxyHTTP(w http.ResponseWriter, r *http.Request, u *Upstream) {
-	target, _ := url.Parse(u.BaseURL())
+	base, tok := u.BaseURL(), u.CSRFToken
+	originSlice, csrfSlice, cookieSlice := []string{base}, []string{tok}, []string{"csrfToken=" + tok}
+	target, _ := url.Parse(base)
 	rp := &httputil.ReverseProxy{
-		Transport:     p.transport,
-		FlushInterval: -1,
+		Transport: p.transport, FlushInterval: -1,
 		Director: func(req *http.Request) {
-			req.URL.Scheme = target.Scheme
-			req.URL.Host = target.Host
-			req.Host = target.Host
-			req.Header.Set("Origin", target.String())
-			if u.CSRFToken != "" {
-				req.Header.Set("x-codeium-csrf-token", u.CSRFToken)
-			}
-			req.Header.Del("Cookie")
-			if u.CSRFToken != "" {
-				req.Header.Set("Cookie", "csrfToken="+u.CSRFToken)
+			req.URL.Scheme, req.URL.Host, req.Host = target.Scheme, target.Host, target.Host
+			req.Header["Origin"] = originSlice
+			delete(req.Header, "Cookie")
+			if tok != "" {
+				req.Header["X-Codeium-Csrf-Token"], req.Header["Cookie"] = csrfSlice, cookieSlice
 			}
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
@@ -408,73 +313,212 @@ func (p *Proxy) reverseProxyHTTP(w http.ResponseWriter, r *http.Request, u *Upst
 			http.Error(rw, "upstream proxy error: "+err.Error(), http.StatusBadGateway)
 		},
 	}
-	rp.ServeHTTP(w, r)
+	p.rpPtr.Store(&rpCache{u.Port, u.CSRFToken, rp})
+	return rp
+}
+
+func (p *Proxy) serveIndex(w http.ResponseWriter, r *http.Request, u *Upstream) {
+	cb, idx := p.codex.Bundle(), p.indexPtr.Load()
+	if idx == nil || idx.port != u.Port || idx.token != u.CSRFToken || idx.bundle != cb {
+		_, _, body, err := p.upGet(r.Context(), u, "/", 4<<20)
+		if err != nil {
+			go p.disc.Scan()
+			http.Error(w, "upstream error: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		raw := transformOfficialHTML(string(body), u.CSRFToken, strings.Trim(strings.TrimPrefix(cb.etag, "W/"), `"`), cb.locale)
+		gz := gzipCompress(raw)
+		var cookie []string
+		if u.CSRFToken != "" {
+			cookie = []string{"csrfToken=" + u.CSRFToken + "; Path=/; SameSite=Lax"}
+		}
+		idx = &indexCacheEntry{u.Port, u.CSRFToken, cb, raw, gz, []string{strconv.Itoa(len(raw))}, []string{strconv.Itoa(len(gz))}, cookie}
+		p.indexPtr.Store(idx)
+	}
+	if len(idx.csrfCookie) > 0 {
+		w.Header()["Set-Cookie"] = idx.csrfCookie
+	}
+	serveCachedResponse(w, r, hdrHTML, hdrNoCacheRev, nil, idx.gzipHTML, idx.rawHTML, idx.gzLen, idx.rawLen)
+}
+
+func findTagEnd(s string, start int) int {
+	for i, q := start, byte(0); i < len(s); i++ {
+		if q != 0 && s[i] == q {
+			q = 0
+		} else if q == 0 && (s[i] == '"' || s[i] == '\'') {
+			q = s[i]
+		} else if q == 0 && s[i] == '>' {
+			return i + 1
+		}
+	}
+	return -1
+}
+
+const (
+	htmlInjectHead = `    <link rel="icon" type="image/svg+xml" href="/__agy_lan/favicon.svg" sizes="any" /><link rel="icon" type="image/png" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" /><link rel="apple-touch-icon" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" /><meta name="apple-mobile-web-app-capable" content="yes" /><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" /><meta name="apple-mobile-web-app-title" content="Antigravity" />` + "\n" +
+		`    <style>html, body { touch-action: manipulation; } @media (display-mode: standalone) { @supports (-webkit-touch-callout: none) { html, body { height: 100% !important; height: 100lvh !important; min-height: 100lvh !important; background-color: var(--background, transparent); } #root, #root .h-\[100dvh\] { height: 100% !important; min-height: 100% !important; } .pb-4:has([data-testid="agent-input-box"][style*="safe-area-inset-bottom"]) { padding-bottom: 0 !important; } [data-testid="agent-input-box"][style*="safe-area-inset-bottom"] { padding-bottom: max(12px, calc(env(safe-area-inset-bottom) - 6px)) !important; } } }</style>` + "\n    <script>" + injectedBootstrapJS + `</script><script src="/__agy_lan/codex-i18n.js?v=`
+	htmlInjectTail = `" defer></script>` + "\n"
+)
+
+func transformOfficialHTML(htmlStr, csrfToken, codexTag, htmlLang string) []byte {
+	var out bytes.Buffer
+	out.Grow(len(htmlStr) + len(htmlInjectHead) + len(codexTag) + len(htmlInjectTail) + 64)
+	injected, wantCSRF, wantLang := false, csrfToken != "", strings.TrimSpace(htmlLang) != ""
+	for i := 0; i < len(htmlStr); {
+		segEnd := len(htmlStr)
+		if rel := strings.IndexByte(htmlStr[i:], '<'); rel >= 0 {
+			segEnd = i + rel
+		}
+		if segEnd > i {
+			s := htmlStr[i:segEnd]
+			if wantCSRF {
+				if ci := strings.Index(s, `"csrfToken":"`); ci >= 0 {
+					if ve := strings.IndexByte(s[ci+13:], '"'); ve >= 0 {
+						out.WriteString(s[:ci+12])
+						out.WriteString(strconv.Quote(csrfToken))
+						s, wantCSRF = s[ci+14+ve:], false
+					}
+				}
+			}
+			out.WriteString(s)
+			if i = segEnd; i == len(htmlStr) {
+				break
+			}
+		}
+		if i+5 < len(htmlStr) {
+			switch c1 := htmlStr[i+1] | 32; {
+			case wantLang && c1 == 'h' && strings.HasPrefix(htmlStr[i:], `<html lang="en">`):
+				out.WriteString(`<html lang=` + strconv.Quote(htmlLang) + `>`)
+				i, wantLang = i+16, false
+				continue
+			case c1 == 'l' && strings.EqualFold(htmlStr[i:i+5], "<link") && htmlStr[i+5] <= ' ':
+				if end := findTagEnd(htmlStr, i+5); end > 0 {
+					tl := strings.ToLower(htmlStr[i:end])
+					if ((strings.Contains(tl, `rel="preconnect"`) || strings.Contains(tl, `rel='preconnect'`)) && (strings.Contains(tl, "fonts.") || strings.Contains(tl, "gstatic.com") || strings.Contains(tl, "googleapis.com"))) ||
+						strings.Contains(tl, `rel="icon"`) || strings.Contains(tl, `rel='icon'`) || strings.Contains(tl, `rel="shortcut icon"`) || strings.Contains(tl, `rel='shortcut icon'`) || strings.Contains(tl, `rel="apple-touch-icon`) || strings.Contains(tl, `rel='apple-touch-icon`) {
+						for i = end; i < len(htmlStr) && htmlStr[i] <= ' '; i++ {
+						}
+						continue
+					}
+				}
+			case c1 == 'm' && strings.EqualFold(htmlStr[i:i+5], "<meta") && htmlStr[i+5] <= ' ':
+				if end := findTagEnd(htmlStr, i+5); end > 0 && (strings.Contains(htmlStr[i:end], "viewport") || strings.Contains(htmlStr[i:end], "VIEWPORT")) {
+					tag, tl := htmlStr[i:end], strings.ToLower(htmlStr[i:end])
+					if (strings.Contains(tl, `name="viewport"`) || strings.Contains(tl, `name='viewport'`)) && !strings.Contains(tl, "viewport-fit") {
+						if ci := strings.Index(tl, "content="); ci >= 0 && ci+9 < len(tag) && (tag[ci+8] == '"' || tag[ci+8] == '\'') {
+							if ce := strings.IndexByte(tag[ci+9:], tag[ci+8]); ce >= 0 {
+								out.WriteString(tag[:ci+9+ce])
+								out.WriteString(", viewport-fit=cover")
+								out.WriteString(tag[ci+9+ce:])
+								i = end
+								continue
+							}
+						}
+					}
+				}
+			case !injected && c1 == '/' && i+7 <= len(htmlStr) && strings.EqualFold(htmlStr[i:i+7], "</head>"):
+				out.WriteString(htmlInjectHead)
+				out.WriteString(codexTag)
+				out.WriteString(htmlInjectTail)
+				injected = true
+			}
+		}
+		out.WriteByte('<')
+		i++
+	}
+	if !injected {
+		return append([]byte(htmlInjectHead+codexTag+htmlInjectTail), out.Bytes()...)
+	}
+	return out.Bytes()
+}
+
+func (p *Proxy) fetchAndCacheAsset(ctx context.Context, u *Upstream, path string) (*cachedAsset, error) {
+	for {
+		p.cacheMu.RLock()
+		var a *cachedAsset
+		if p.cachePort == u.Port && p.cacheToken == u.CSRFToken {
+			a = p.assets[path]
+		}
+		p.cacheMu.RUnlock()
+		if a != nil {
+			return a, nil
+		}
+		p.cacheMu.Lock()
+		if p.cachePort != u.Port || p.cacheToken != u.CSRFToken {
+			p.cachePort, p.cacheToken, p.assets = u.Port, u.CSRFToken, make(map[string]*cachedAsset)
+		} else if a = p.assets[path]; a != nil {
+			p.cacheMu.Unlock()
+			return a, nil
+		}
+		if ch := p.inflight[path]; ch != nil {
+			p.cacheMu.Unlock()
+			<-ch
+			continue
+		}
+		ch := make(chan struct{})
+		p.inflight[path] = ch
+		p.cacheMu.Unlock()
+
+		code, hdr, raw, err := p.upGet(ctx, u, path, 48<<20)
+		var asset *cachedAsset
+		if err == nil && code != http.StatusOK {
+			err = fmt.Errorf("upstream status %d", code)
+		} else if err == nil {
+			if (strings.HasSuffix(path, ".css") || path == "/main.js") && bytes.Contains(raw, []byte("fonts.googleapis.com")) {
+				raw = reGoogleFonts.ReplaceAll(raw, nil)
+			}
+			ct := hdr.Get("Content-Type")
+			if ct == "" {
+				ct = "application/octet-stream"
+				if strings.HasSuffix(path, ".js") {
+					ct = "application/javascript; charset=utf-8"
+				} else if strings.HasSuffix(path, ".css") {
+					ct = "text/css; charset=utf-8"
+				}
+			}
+			sum, gz := sha256.Sum256(raw), gzipCompress(raw)
+			asset = &cachedAsset{[]string{ct}, []string{`W/"` + hex.EncodeToString(sum[:8]) + `"`}, []string{strconv.Itoa(len(raw))}, []string{strconv.Itoa(len(gz))}, raw, gz}
+		}
+		p.cacheMu.Lock()
+		delete(p.inflight, path)
+		if err == nil && p.cachePort == u.Port && p.cacheToken == u.CSRFToken && len(p.assets) < 128 {
+			p.assets[path] = asset
+		}
+		close(ch)
+		p.cacheMu.Unlock()
+		return asset, err
+	}
 }
 
 func (p *Proxy) relayWebSocket(w http.ResponseWriter, r *http.Request, u *Upstream) {
-	clientConn, err := p.wsUpgrader.Upgrade(w, r, nil)
+	cc, err := p.wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	p.activeWS.Add(1)
-	defer p.activeWS.Add(-1)
-	defer clientConn.Close()
-
-	dialer := websocket.Dialer{
-		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
-		HandshakeTimeout:  10 * time.Second,
-		EnableCompression: true,
-	}
-	hdr := http.Header{}
-	hdr.Set("Origin", u.BaseURL())
-	if u.CSRFToken != "" {
-		hdr.Set("x-codeium-csrf-token", u.CSRFToken)
-		hdr.Set("Cookie", "csrfToken="+u.CSRFToken)
-	}
+	defer func() { p.activeWS.Add(-1); cc.Close() }()
+	hdr := make(http.Header, 4)
+	setUpstreamHeaders(hdr, u)
 	if proto := r.Header.Get("Sec-WebSocket-Protocol"); proto != "" {
 		hdr.Set("Sec-WebSocket-Protocol", proto)
 	}
-
-	upstreamURL := fmt.Sprintf("wss://127.0.0.1:%d%s", u.Port, r.URL.RequestURI())
-	upstreamConn, _, err := dialer.DialContext(r.Context(), upstreamURL, hdr)
+	uc, _, err := p.wsDialer.DialContext(r.Context(), fmt.Sprintf("wss://127.0.0.1:%d%s", u.Port, r.URL.RequestURI()), hdr)
 	if err != nil {
 		return
 	}
-	defer upstreamConn.Close()
-
-	errCh := make(chan error, 2)
+	defer uc.Close()
+	errCh := make(chan struct{}, 2)
 	pump := func(dst, src *websocket.Conn) {
 		for {
-			mt, data, err := src.ReadMessage()
-			if err != nil {
-				errCh <- err
-				return
-			}
-			if err := dst.WriteMessage(mt, data); err != nil {
-				errCh <- err
+			if mt, data, err := src.ReadMessage(); err != nil || dst.WriteMessage(mt, data) != nil {
+				errCh <- struct{}{}
 				return
 			}
 		}
 	}
-	go pump(upstreamConn, clientConn)
-	go pump(clientConn, upstreamConn)
+	go pump(uc, cc)
+	go pump(cc, uc)
 	<-errCh
-}
-
-// Single-WebSocket RPC multiplexer for long-lived Subscribe*/Watch*/*Stream calls
-// so HTTP/1.1 browsers (especially iOS Safari) never exhaust their 6-connection host limit.
-const (
-	muxOpen   byte = 1
-	muxCancel byte = 3
-	muxHead   byte = 4
-	muxChunk  byte = 5
-	muxEnd    byte = 6
-	muxErr    byte = 7
-)
-
-type muxMeta struct {
-	Path    string            `json:"path"`
-	Headers map[string]string `json:"headers"`
 }
 
 func (p *Proxy) handleRPCMux(w http.ResponseWriter, r *http.Request) {
@@ -483,62 +527,36 @@ func (p *Proxy) handleRPCMux(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.activeWS.Add(1)
-	defer p.activeWS.Add(-1)
-	defer conn.Close()
+	defer func() { p.activeWS.Add(-1); conn.Close() }()
 	conn.SetReadLimit(4 << 20)
 
-	var writeMu sync.Mutex
-	sendFrame := func(typ byte, id uint32, payload []byte) error {
-		var hdr [5]byte
-		hdr[0] = typ
-		binary.BigEndian.PutUint32(hdr[1:5], id)
+	var writeMu, streamsMu sync.Mutex
+	writeWS := func(mt int, typ byte, id uint32, pl []byte) error {
+		if mt == websocket.BinaryMessage {
+			f := make([]byte, 5+len(pl))
+			f[0] = typ
+			binary.BigEndian.PutUint32(f[1:5], id)
+			copy(f[5:], pl)
+			pl = f
+		}
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-		mw, err := conn.NextWriter(websocket.BinaryMessage)
-		if err != nil {
-			return err
-		}
-		if _, err := mw.Write(hdr[:]); err != nil {
-			_ = mw.Close()
-			return err
-		}
-		if len(payload) > 0 {
-			if _, err := mw.Write(payload); err != nil {
-				_ = mw.Close()
-				return err
-			}
-		}
-		return mw.Close()
+		return conn.WriteMessage(mt, pl)
 	}
 
 	ctx, cancelAll := context.WithCancel(r.Context())
 	defer cancelAll()
-
-	var streamsMu sync.Mutex
 	streams := make(map[uint32]context.CancelFunc)
-	defer func() {
-		streamsMu.Lock()
-		for _, fn := range streams {
-			fn()
-		}
-		streamsMu.Unlock()
-	}()
-
-	// Keepalive pings
 	go func() {
-		t := time.NewTicker(25 * time.Second)
-		defer t.Stop()
-		for {
+		for t := time.NewTicker(25 * time.Second); ; {
 			select {
 			case <-ctx.Done():
+				t.Stop()
 				return
 			case <-t.C:
-				writeMu.Lock()
-				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-				err := conn.WriteMessage(websocket.PingMessage, nil)
-				writeMu.Unlock()
-				if err != nil {
+				if writeWS(websocket.PingMessage, 0, 0, nil) != nil {
+					t.Stop()
 					cancelAll()
 					return
 				}
@@ -546,7 +564,55 @@ func (p *Proxy) handleRPCMux(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	streamClient := &http.Client{Transport: p.transport}
+	forward := func(sCtx context.Context, sid uint32, up *Upstream, path string, reqHdrs map[string]string, reqBody []byte, sCancel context.CancelFunc) {
+		defer func() { sCancel(); streamsMu.Lock(); delete(streams, sid); streamsMu.Unlock() }()
+		sendErr := func(e error) {
+			if sCtx.Err() == nil {
+				_ = writeWS(websocket.BinaryMessage, 7, sid, []byte(e.Error()))
+			}
+		}
+		req, err := http.NewRequestWithContext(sCtx, http.MethodPost, up.BaseURL()+path, bytes.NewReader(reqBody))
+		if err != nil {
+			sendErr(err)
+			return
+		}
+		for k, v := range reqHdrs {
+			if lk := strings.ToLower(k); lk != "host" && lk != "origin" && lk != "cookie" && lk != "content-length" && lk != "connection" {
+				req.Header.Set(k, v)
+			}
+		}
+		setUpstreamHeaders(req.Header, up)
+		resp, err := p.muxClient.Do(req)
+		if err != nil {
+			sendErr(err)
+			return
+		}
+		defer resp.Body.Close()
+		hdrs := make(map[string]string, len(resp.Header))
+		for k, vv := range resp.Header {
+			if lk := strings.ToLower(k); lk != "content-length" && lk != "content-encoding" && lk != "transfer-encoding" && lk != "connection" && lk != "set-cookie" {
+				hdrs[k] = strings.Join(vv, ", ")
+			}
+		}
+		if hb, _ := json.Marshal(map[string]any{"status": resp.StatusCode, "headers": hdrs}); writeWS(websocket.BinaryMessage, 4, sid, hb) != nil {
+			return
+		}
+		buf := muxBufPool.Get().([]byte)
+		defer muxBufPool.Put(buf)
+		for {
+			n, rerr := resp.Body.Read(buf)
+			if n > 0 && writeWS(websocket.BinaryMessage, 5, sid, buf[:n]) != nil {
+				return
+			}
+			if rerr == io.EOF {
+				_ = writeWS(websocket.BinaryMessage, 6, sid, nil)
+				return
+			} else if rerr != nil {
+				sendErr(rerr)
+				return
+			}
+		}
+	}
 
 	for {
 		mt, data, err := conn.ReadMessage()
@@ -556,271 +622,43 @@ func (p *Proxy) handleRPCMux(w http.ResponseWriter, r *http.Request) {
 		if mt != websocket.BinaryMessage || len(data) < 5 {
 			continue
 		}
-		typ := data[0]
-		id := binary.BigEndian.Uint32(data[1:5])
-		payload := data[5:]
-
-		switch typ {
-		case muxCancel:
+		switch typ, id, payload := data[0], binary.BigEndian.Uint32(data[1:5]), data[5:]; typ {
+		case 3:
 			streamsMu.Lock()
 			if cfn, ok := streams[id]; ok {
 				cfn()
 				delete(streams, id)
 			}
 			streamsMu.Unlock()
-
-		case muxOpen:
-			if len(payload) < 4 {
-				_ = sendFrame(muxErr, id, []byte("bad frame"))
-				continue
+		case 1:
+			var meta struct {
+				Path    string            `json:"path"`
+				Headers map[string]string `json:"headers"`
 			}
-			metaLen := binary.BigEndian.Uint32(payload[:4])
-			if int(4+metaLen) > len(payload) {
-				_ = sendFrame(muxErr, id, []byte("bad meta"))
-				continue
-			}
-			var meta muxMeta
-			if err := json.Unmarshal(payload[4:4+metaLen], &meta); err != nil || !reValidRPCPath.MatchString(meta.Path) {
-				_ = sendFrame(muxErr, id, []byte("invalid rpc path"))
-				continue
-			}
-			bodyBytes := append([]byte(nil), payload[4+metaLen:]...)
-
-			u := p.getUpstream()
-			if u == nil {
-				_ = sendFrame(muxErr, id, []byte("upstream unavailable"))
-				continue
-			}
-
-			sCtx, sCancel := context.WithCancel(ctx)
-			streamsMu.Lock()
-			if len(streams) >= 64 {
-				streamsMu.Unlock()
-				sCancel()
-				_ = sendFrame(muxErr, id, []byte("too many streams"))
-				continue
-			}
-			streams[id] = sCancel
-			streamsMu.Unlock()
-
-			go func(streamID uint32, up *Upstream, m muxMeta, reqBody []byte, sc context.Context, cancelFn context.CancelFunc) {
-				defer func() {
-					cancelFn()
-					streamsMu.Lock()
-					delete(streams, streamID)
-					streamsMu.Unlock()
-				}()
-
-				req, err := http.NewRequestWithContext(sc, http.MethodPost, up.BaseURL()+m.Path, bytes.NewReader(reqBody))
-				if err != nil {
-					_ = sendFrame(muxErr, streamID, []byte(err.Error()))
-					return
-				}
-				for k, v := range m.Headers {
-					switch strings.ToLower(k) {
-					case "host", "origin", "cookie", "content-length", "connection":
-						continue
-					}
-					req.Header.Set(k, v)
-				}
-				req.Header.Set("Origin", up.BaseURL())
-				if up.CSRFToken != "" {
-					req.Header.Set("x-codeium-csrf-token", up.CSRFToken)
-					req.Header.Set("Cookie", "csrfToken="+up.CSRFToken)
-				}
-
-				resp, err := streamClient.Do(req)
-				if err != nil {
-					if sc.Err() == nil {
-						_ = sendFrame(muxErr, streamID, []byte(err.Error()))
-					}
-					return
-				}
-				defer resp.Body.Close()
-
-				hdrs := make(map[string]string, len(resp.Header))
-				for k, vv := range resp.Header {
-					switch strings.ToLower(k) {
-					case "content-length", "content-encoding", "transfer-encoding", "connection", "set-cookie":
-						continue
-					}
-					hdrs[k] = strings.Join(vv, ", ")
-				}
-				headBytes, _ := json.Marshal(map[string]any{"status": resp.StatusCode, "headers": hdrs})
-				if err := sendFrame(muxHead, streamID, headBytes); err != nil {
-					return
-				}
-
-				buf := make([]byte, 32*1024)
-				for {
-					n, rerr := resp.Body.Read(buf)
-					if n > 0 {
-						if err := sendFrame(muxChunk, streamID, buf[:n]); err != nil {
-							return
+			errMsg := "invalid rpc frame"
+			if len(payload) >= 4 {
+				if ml := binary.BigEndian.Uint32(payload[:4]); ml <= uint32(len(payload)-4) && json.Unmarshal(payload[4:4+ml], &meta) == nil && reValidRPCPath.MatchString(meta.Path) {
+					if u := p.getUpstream(); u == nil {
+						errMsg = "upstream unavailable"
+					} else {
+						streamsMu.Lock()
+						if len(streams) < 64 {
+							sCtx, sCancel := context.WithCancel(ctx)
+							streams[id] = sCancel
+							streamsMu.Unlock()
+							go forward(sCtx, id, u, meta.Path, meta.Headers, append([]byte(nil), payload[4+ml:]...), sCancel)
+							continue
 						}
-					}
-					if rerr != nil {
-						if rerr == io.EOF {
-							_ = sendFrame(muxEnd, streamID, nil)
-						} else if sc.Err() == nil {
-							_ = sendFrame(muxErr, streamID, []byte(rerr.Error()))
-						}
-						return
+						streamsMu.Unlock()
+						errMsg = "too many streams"
 					}
 				}
-			}(id, u, meta, bodyBytes, sCtx, sCancel)
+			}
+			_ = writeWS(websocket.BinaryMessage, 7, id, []byte(errMsg))
 		}
 	}
 }
 
-const waitingSplashHTML = `<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" type="image/svg+xml" href="/__agy_lan/favicon.svg" sizes="any" />
-<link rel="icon" type="image/png" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" />
-<link rel="apple-touch-icon" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" />
-<meta http-equiv="refresh" content="3"><title>Antigravity 局域网</title>
-<style>body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#0d0d0f;color:#e4e4e7;font-family:-apple-system,sans-serif;text-align:center;padding:24px}</style>
-</head><body><div><h3>正在连接本机 Antigravity…</h3><p style="color:#a1a1aa;font-size:14px">请确认电脑上的 Antigravity 桌面应用已启动，页面将自动刷新。</p></div></body></html>`
+const waitingSplashHTML = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/__agy_lan/favicon.svg" sizes="any"/><link rel="icon" type="image/png" sizes="180x180" href="/__agy_lan/apple-touch-icon.png"/><link rel="apple-touch-icon" sizes="180x180" href="/__agy_lan/apple-touch-icon.png"/><meta http-equiv="refresh" content="3"><title>Antigravity 局域网</title><style>body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#0d0d0f;color:#e4e4e7;font-family:-apple-system,sans-serif;text-align:center;padding:24px}</style></head><body><div><h3>正在连接本机 Antigravity…</h3><p style="color:#a1a1aa;font-size:14px">请确认电脑上的 Antigravity 桌面应用已启动，页面将自动刷新。</p></div></body></html>`
 
-const injectedBootstrapJS = `(() => {
-  if (location.pathname === "/onboarding") {
-    location.replace("/");
-  }
-  const origPush = history.pushState.bind(history);
-  const origReplace = history.replaceState.bind(history);
-  const guardPath = (fn) => function(state, unused, url) {
-    if (typeof url === "string" && url.includes("/onboarding")) return fn(state, unused, "/");
-    return fn(state, unused, url);
-  };
-  history.pushState = guardPath(origPush);
-  history.replaceState = guardPath(origReplace);
-
-  // Fast-stub blocked telemetry/font hosts so mobile browsers never stall 30s.
-  const blocked = ["play.google.com", "fonts.googleapis.com", "fonts.gstatic.com"];
-  const rawFetch = window.fetch.bind(window);
-  if (navigator.sendBeacon) {
-    const rawBeacon = navigator.sendBeacon.bind(navigator);
-    navigator.sendBeacon = function(url, data) {
-      if (typeof url === "string" && blocked.some((b) => url.includes(b))) return true;
-      return rawBeacon(url, data);
-    };
-  }
-
-  // Multiplex long-lived streaming RPCs over one WebSocket to avoid HTTP/1.1 6-connection deadlock.
-  const STREAM_RE = /\/exa\.language_server_pb\.[\w.]+\/\w*(Subscribe|Watch|Stream)\w*$/;
-  const OPEN = 1, CANCEL = 3, HEAD = 4, CHUNK = 5, END = 6, ERR = 7;
-  const enc = new TextEncoder(), dec = new TextDecoder();
-  let sock = null, sockPromise = null, nextId = 1, brokenUntil = 0;
-  const streams = new Map();
-
-  function frame(type, id, payload) {
-    const out = new Uint8Array(5 + payload.length);
-    out[0] = type;
-    new DataView(out.buffer).setUint32(1, id);
-    out.set(payload, 5);
-    return out;
-  }
-
-  function connectMux() {
-    if (sock && sock.readyState === WebSocket.OPEN) return Promise.resolve(sock);
-    if (sockPromise) return sockPromise;
-    sockPromise = new Promise((resolve, reject) => {
-      let opened = false;
-      const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/__agy_lan/rpc-mux");
-      ws.binaryType = "arraybuffer";
-      ws.onopen = () => { opened = true; sock = ws; resolve(ws); };
-      ws.onmessage = (ev) => {
-        const buf = new Uint8Array(ev.data);
-        if (buf.length < 5) return;
-        const type = buf[0];
-        const id = new DataView(buf.buffer, buf.byteOffset).getUint32(1);
-        const s = streams.get(id);
-        if (!s) return;
-        const payload = buf.subarray(5);
-        if (type === HEAD) s.head(JSON.parse(dec.decode(payload)));
-        else if (type === CHUNK) s.chunk(payload.slice());
-        else if (type === END) { streams.delete(id); s.end(); }
-        else if (type === ERR) { streams.delete(id); s.fail(new TypeError(dec.decode(payload))); }
-      };
-      ws.onerror = () => { if (!opened) reject(new Error("mux error")); };
-      ws.onclose = () => {
-        if (sock === ws) sock = null;
-        sockPromise = null;
-        if (!opened) { reject(new Error("mux closed")); return; }
-        for (const s of streams.values()) s.fail(new TypeError("network error"));
-        streams.clear();
-      };
-    });
-    return sockPromise;
-  }
-
-  async function readBody(input, init) {
-    const isReq = typeof Request !== "undefined" && input instanceof Request;
-    const body = init && init.body !== undefined ? init.body : null;
-    if (body === null) return isReq ? new Uint8Array(await input.clone().arrayBuffer()) : new Uint8Array(0);
-    if (typeof body === "string") return enc.encode(body);
-    if (body instanceof ArrayBuffer) return new Uint8Array(body);
-    if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
-    return new Uint8Array(await new Response(body).arrayBuffer());
-  }
-
-  function muxFetch(ws, pathname, headers, bodyBytes, signal) {
-    return new Promise((resolve, reject) => {
-      const id = nextId++;
-      let ctrl = null, done = false;
-      const body = new ReadableStream({
-        start(c) { ctrl = c; },
-        cancel() { if (!done) { done = true; streams.delete(id); try { ws.send(frame(CANCEL, id, new Uint8Array(0))); } catch (_) {} } }
-      });
-      const entry = {
-        head(h) {
-          const noBody = h.status === 101 || h.status === 204 || h.status === 205 || h.status === 304;
-          resolve(new Response(noBody ? null : body, { status: h.status, headers: h.headers || {} }));
-        },
-        chunk(b) { try { ctrl.enqueue(b); } catch (_) {} },
-        end() { done = true; try { ctrl.close(); } catch (_) {} },
-        fail(err) { done = true; reject(err); try { ctrl.error(err); } catch (_) {} }
-      };
-      streams.set(id, entry);
-      if (signal) {
-        const onAbort = () => {
-          if (done) return;
-          done = true; streams.delete(id);
-          try { ws.send(frame(CANCEL, id, new Uint8Array(0))); } catch (_) {}
-          const ae = new DOMException("Aborted", "AbortError");
-          reject(ae); try { ctrl.error(ae); } catch (_) {}
-        };
-        if (signal.aborted) { onAbort(); return; }
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-      const meta = enc.encode(JSON.stringify({ path: pathname, headers }));
-      const payload = new Uint8Array(4 + meta.length + bodyBytes.length);
-      new DataView(payload.buffer).setUint32(0, meta.length);
-      payload.set(meta, 4);
-      payload.set(bodyBytes, 4 + meta.length);
-      try { ws.send(frame(OPEN, id, payload)); } catch (e) { streams.delete(id); reject(e); }
-    });
-  }
-
-  window.fetch = async function(input, init) {
-    const rawUrl = typeof input === "string" ? input : (input && input.url ? input.url : "");
-    if (rawUrl && blocked.some((b) => rawUrl.includes(b))) {
-      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
-    }
-    try {
-      const isReq = typeof Request !== "undefined" && input instanceof Request;
-      const method = String((init && init.method) || (isReq && input.method) || "GET").toUpperCase();
-      const url = new URL(rawUrl, location.href);
-      if (method === "POST" && url.origin === location.origin && STREAM_RE.test(url.pathname) && Date.now() >= brokenUntil && typeof WebSocket !== "undefined") {
-        const bytes = await readBody(input, init);
-        const hdrs = {};
-        new Headers((init && init.headers) || (isReq ? input.headers : undefined)).forEach((v, k) => { hdrs[k] = v; });
-        const ws = await connectMux();
-        return await muxFetch(ws, url.pathname, hdrs, bytes, (init && init.signal) || (isReq ? input.signal : undefined));
-      }
-    } catch (_) {
-      brokenUntil = Date.now() + 3000;
-    }
-    return rawFetch(input, init);
-  };
-})();`
+const injectedBootstrapJS = `(()=>{if(location.pathname==="/onboarding")location.replace("/");const gp=fn=>function(s,u,url){return fn(s,u,typeof url==="string"&&url.includes("/onboarding")?"/":url);};history.pushState=gp(history.pushState.bind(history));history.replaceState=gp(history.replaceState.bind(history));if(navigator.standalone===true||matchMedia?.("(display-mode: standalone)").matches)addEventListener("focusout",()=>setTimeout(()=>{const ae=document.activeElement;if(!ae||(ae.tagName!=="INPUT"&&ae.tagName!=="TEXTAREA"&&!ae.isContentEditable))scrollTo(0,0);},80),true);const blocked=["play.google.com","fonts.googleapis.com","fonts.gstatic.com"],rawFetch=fetch.bind(window);if(navigator.sendBeacon){const rb=navigator.sendBeacon.bind(navigator);navigator.sendBeacon=(u,d)=>(typeof u==="string"&&blocked.some(b=>u.includes(b)))?true:rb(u,d);}const STREAM_RE=/\/exa\.language_server_pb\.[\w.]+\/\w*(Subscribe|Watch|Stream)\w*$/,enc=new TextEncoder(),dec=new TextDecoder(),streams=new Map();let sock=null,sp=null,nextId=1,brokenUntil=0;const frame=(t,id,p)=>{const o=new Uint8Array(5+(p?p.length:0));o[0]=t;new DataView(o.buffer).setUint32(1,id);if(p&&p.length)o.set(p,5);return o;},conn=()=>(sock&&sock.readyState===1)?Promise.resolve(sock):(sp||(sp=new Promise((res,rej)=>{let ok=false;const ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/__agy_lan/rpc-mux");ws.binaryType="arraybuffer";ws.onopen=()=>{ok=true;sock=ws;res(ws);};ws.onmessage=ev=>{const b=new Uint8Array(ev.data);if(b.length<5)return;const t=b[0],id=new DataView(b.buffer,b.byteOffset).getUint32(1),s=streams.get(id);if(!s)return;const pl=b.subarray(5);if(t===4)s.head(JSON.parse(dec.decode(pl)));else if(t===5)s.chunk(pl.slice());else if(t===6){streams.delete(id);s.end();}else if(t===7){streams.delete(id);s.fail(new TypeError(dec.decode(pl)));}};ws.onerror=()=>{if(!ok)rej(new Error("mux error"));};ws.onclose=()=>{if(sock===ws)sock=null;sp=null;if(!ok){rej(new Error("mux closed"));return;}for(const s of streams.values())s.fail(new TypeError("network error"));streams.clear();};}))),readBody=async(i,n)=>{const r=typeof Request!=="undefined"&&i instanceof Request,b=n&&n.body!==undefined?n.body:null;if(b===null)return r?new Uint8Array(await i.clone().arrayBuffer()):new Uint8Array(0);if(typeof b==="string")return enc.encode(b);if(b instanceof ArrayBuffer)return new Uint8Array(b);if(ArrayBuffer.isView(b))return new Uint8Array(b.buffer,b.byteOffset,b.byteLength).slice();return new Uint8Array(await new Response(b).arrayBuffer());},muxFetch=(ws,path,hdrs,bytes,sig)=>new Promise((res,rej)=>{const id=nextId++;let ctrl=null,done=false;const body=new ReadableStream({start(c){ctrl=c;},cancel(){if(!done){done=true;streams.delete(id);try{ws.send(frame(3,id));}catch(_){}}}});streams.set(id,{head(h){res(new Response((h.status===101||h.status===204||h.status===205||h.status===304)?null:body,{status:h.status,headers:h.headers||{}}));},chunk(b){try{ctrl.enqueue(b);}catch(_){}},end(){done=true;try{ctrl.close();}catch(_){}},fail(e){done=true;rej(e);try{ctrl.error(e);}catch(_){}}});if(sig){const ab=()=>{if(done)return;done=true;streams.delete(id);try{ws.send(frame(3,id));}catch(_){}const e=new DOMException("Aborted","AbortError");rej(e);try{ctrl.error(e);}catch(_){}};if(sig.aborted){ab();return;}sig.addEventListener("abort",ab,{once:true});}const meta=enc.encode(JSON.stringify({path,headers:hdrs})),out=new Uint8Array(9+meta.length+bytes.length),dv=new DataView(out.buffer);out[0]=1;dv.setUint32(1,id);dv.setUint32(5,meta.length);out.set(meta,9);out.set(bytes,9+meta.length);try{ws.send(out);}catch(e){streams.delete(id);rej(e);}});window.fetch=async function(i,n){const u=typeof i==="string"?i:(i&&i.url||"");if(u&&blocked.some(b=>u.includes(b)))return new Response("{}",{status:200,headers:{"Content-Type":"application/json"}});try{const r=typeof Request!=="undefined"&&i instanceof Request,m=String((n&&n.method)||(r&&i.method)||"GET").toUpperCase(),url=new URL(u,location.href);if(m==="POST"&&url.origin===location.origin&&STREAM_RE.test(url.pathname)&&Date.now()>=brokenUntil&&typeof WebSocket!=="undefined"){const hdrs={};new Headers((n&&n.headers)||(r?i.headers:undefined)).forEach((v,k)=>{hdrs[k]=v;});return await muxFetch(await conn(),url.pathname,hdrs,await readBody(i,n),(n&&n.signal)||(r?i.signal:undefined));}}catch(_){brokenUntil=Date.now()+3000;}return rawFetch(i,n);};})();`
