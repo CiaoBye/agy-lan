@@ -269,13 +269,14 @@ func TestTransformOfficialHTML(t *testing.T) {
 		t.Fatalf("unexpected apple-touch-icon.png response: code=%d ct=%s len=%d", pngRec.Code, pngRec.Header().Get("Content-Type"), pngRec.Body.Len())
 	}
 
-	// Verify iOS PWA standalone isolation, viewport-fit=cover injection/dedup, and focusout reset
+	// Verify iOS PWA standalone class injection (independent of @media display-mode), viewport-fit=cover injection/dedup, and focusout reset
 	for _, want := range []string{
-		"@media (display-mode: standalone)",
-		"@supports (-webkit-touch-callout: none)",
+		`agy-ios-pwa`,
+		`navigator.standalone===true`,
+		`html.agy-ios-pwa, html.agy-ios-pwa body`,
 		"100lvh !important",
-		`#root, #root .h-\[100dvh\]`,
-		`.pb-4:has([data-testid="agent-input-box"][style*="safe-area-inset-bottom"])`,
+		`html.agy-ios-pwa #root, html.agy-ios-pwa #root .h-\[100dvh\]`,
+		`:is(.p-2, .pb-4, .pb-6):has([data-testid="agent-input-box"][style*="safe-area-inset-bottom"])`,
 		`max(12px, calc(env(safe-area-inset-bottom) - 6px))`,
 		`focusout`,
 		`scrollTo(0,0)`,
@@ -283,6 +284,12 @@ func TestTransformOfficialHTML(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("transformed HTML missing PWA/iOS adaptation fragment %q", want)
 		}
+	}
+	if strings.Contains(out, "@media (display-mode: standalone)") {
+		t.Fatal("iOS PWA CSS must not rely on @media (display-mode: standalone) which fails for apple-mobile-web-app-capable web clips")
+	}
+	if idxScript, idxStyle := strings.Index(out, `classList.add("agy-ios-pwa")`), strings.Index(out, `html.agy-ios-pwa, html.agy-ios-pwa body`); idxScript < 0 || idxStyle < 0 || idxScript > idxStyle {
+		t.Fatalf("expected agy-ios-pwa class script before PWA style block (script=%d style=%d)", idxScript, idxStyle)
 	}
 	vpMissing := `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body></body></html>`
 	outVP := string(transformOfficialHTML(vpMissing, "", "", ""))
