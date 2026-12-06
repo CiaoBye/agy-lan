@@ -10,12 +10,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestLANAuthBoundaryAndPairing(t *testing.T) {
@@ -219,6 +223,7 @@ func TestCodexI18nHotReloadAndGzip(t *testing.T) {
 func TestTransformOfficialHTML(t *testing.T) {
 	raw := `<!DOCTYPE html><html lang="en"><head>
 <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter">
 <link
   rel="icon"
   type="image/svg+xml"
@@ -226,8 +231,8 @@ func TestTransformOfficialHTML(t *testing.T) {
 />
 <script>window.__APP_CONFIG__={"csrfToken":"old"};</script></head><body></body></html>`
 	out := string(transformOfficialHTML(raw, "new-tok", "abc123", "zh-CN"))
-	if strings.Contains(out, "fonts.googleapis.com\" crossorigin") {
-		t.Fatal("preconnect link should be stripped")
+	if strings.Contains(out, "fonts.googleapis.com\" crossorigin") || strings.Contains(out, "css2?family=Inter") {
+		t.Fatal("preconnect and google fonts stylesheet links should be stripped")
 	}
 	if strings.Contains(out, "🎁") {
 		t.Fatal("upstream gift emoji favicon should be stripped")
@@ -520,3 +525,69 @@ func TestUsageMonitorHostI18nAutoAndHotReload(t *testing.T) {
 		t.Fatalf("expected usage-monitor only to work, got source=%s locale=%s", b.source, b.locale)
 	}
 }
+
+func TestRelayWebSocketAgainstHTTP2Upstream(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	upSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html><head></head><body>ok</body></html>`))
+		case "/connect-websocket":
+			c, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				t.Logf("upstream ws upgrade failed (proto=%s): %v", r.Proto, err)
+				return
+			}
+			defer c.Close()
+			mt, msg, err := c.ReadMessage()
+			if err == nil {
+				_ = c.WriteMessage(mt, msg)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	upSrv.EnableHTTP2 = true
+	upSrv.StartTLS()
+	defer upSrv.Close()
+
+	pu, _ := url.Parse(upSrv.URL)
+	port, _ := strconv.Atoi(pu.Port())
+
+	disc := NewDiscoverer(nil)
+	disc.setCurrent(&Upstream{PID: 1, Port: port, CSRFToken: "tok-ws", Version: "2.38.0"})
+	proxy := NewProxy(disc, NewI18nProvider(t.TempDir(), "", "off"))
+
+	// Trigger HTTP/2 transport initialization via an upstream GET (e.g. serveIndex),
+	// matching real startup where HTTP traffic shares or precedes WebSocket upgrades.
+	idxRec := httptest.NewRecorder()
+	idxReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:58900/", nil)
+	proxy.ServeHTTP(idxRec, idxReq)
+	if idxRec.Code != http.StatusOK {
+		t.Fatalf("expected index 200, got %d: %s", idxRec.Code, idxRec.Body.String())
+	}
+
+	gwSrv := httptest.NewServer(proxy)
+	defer gwSrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(gwSrv.URL, "http") + "/connect-websocket"
+	hdr := http.Header{"Origin": {gwSrv.URL}}
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatalf("gateway ws dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("ping-mendel")); err != nil {
+		t.Fatalf("ws write failed: %v", err)
+	}
+	_, got, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("ws read failed (expected relayed echo, got close/error): %v", err)
+	}
+	if string(got) != "ping-mendel" {
+		t.Fatalf("expected echoed message %q, got %q", "ping-mendel", string(got))
+	}
+}
+
