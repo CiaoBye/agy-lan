@@ -66,7 +66,7 @@ cat > "${PLUGIN_DIR}/plugin.json" <<'EOF'
 {
   "name": "agy-lan",
   "displayName": "agy-lan",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "极简纯局域网网关：在手机浏览器秒开官方 Antigravity 界面，自动兼容本地 usage-monitor 与 codex-theme 宿主汉化。关闭插件即停止后台服务。",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/CiaoBye/agy-lan",
