@@ -48,11 +48,16 @@ type Discoverer struct {
 }
 
 var (
-	hdrNoCacheRev   = []string{"no-cache, no-store, must-revalidate"}
-	reGoogleFonts   = regexp.MustCompile(`@import\s+url\(\s*(?:'https://fonts\.googleapis\.com/[^'\r\n]*'|"https://fonts\.googleapis\.com/[^"\r\n]*"|https://fonts\.googleapis\.com/[^)\s\r\n]*)\s*\)\s*;?`)
-	reValidRPCPath  = regexp.MustCompile(`^/exa\.language_server_pb\.[A-Za-z0-9_.]+/[A-Za-z0-9_]+$`)
-	staticCachePath = map[string]bool{"/main.js": true, "/jetbox.css": true, "/compiled_tailwind.css": true, "/prism_bundle.js": true, "/diff_worker.js": true, "/audio_processor.js": true, "/icon.png": true}
-	muxBufPool      = sync.Pool{New: func() any { return make([]byte, 32*1024) }}
+	hdrNoCacheRev         = []string{"no-cache, no-store, must-revalidate"}
+	reGoogleFonts         = regexp.MustCompile(`@import\s+url\(\s*(?:'https://fonts\.googleapis\.com/[^'\r\n]*'|"https://fonts\.googleapis\.com/[^"\r\n]*"|https://fonts\.googleapis\.com/[^)\s\r\n]*)\s*\)\s*;?`)
+	reValidRPCPath        = regexp.MustCompile(`^/exa\.language_server_pb\.[A-Za-z0-9_.]+/[A-Za-z0-9_]+$`)
+	reSidebarRowTouchGate = regexp.MustCompile(`if\(!([A-Za-z_$][\w$]*)&&([A-Za-z_$][\w$]*)\.type==="row"\)return ([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*)\);`)
+	reAutoScrollVars      = regexp.MustCompile(`var ([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.scrollTop,\s*([A-Za-z_$][\w$]*)=Math\.max\(0,\s*([A-Za-z_$][\w$]*)\.scrollHeight-([A-Za-z_$][\w$]*)\.clientHeight\),`)
+	reAutoScrollInputFn   = regexp.MustCompile(`\(([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\(\)\)&&([A-Za-z_$][\w$]*)\.y\?`)
+	reAutoScrollToggle    = regexp.MustCompile(`([A-Za-z_$][\w$]*)<0&&!([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)\?\(([A-Za-z_$][\w$]*)\.current=!1,\s*([A-Za-z_$][\w$]*)\.delete\(([A-Za-z_$][\w$]*)\)\):([A-Za-z_$][\w$]*)>0&&([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)\.current&&!([A-Za-z_$][\w$]*)&&\(([A-Za-z_$][\w$]*)\.current=!0\)`)
+	reAutoScrollSnapClamp = regexp.MustCompile(`behavior:"instant"\}\);([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.scrollTop;([A-Za-z_$][\w$]*)\.current=([A-Za-z_$][\w$]*);([A-Za-z_$][\w$]*)\.current=([A-Za-z_$][\w$]*);`)
+	staticCachePath       = map[string]bool{"/main.js": true, "/jetbox.css": true, "/compiled_tailwind.css": true, "/prism_bundle.js": true, "/diff_worker.js": true, "/audio_processor.js": true, "/icon.png": true}
+	muxBufPool            = sync.Pool{New: func() any { return make([]byte, 32*1024) }}
 )
 
 func newLoopbackTransport(maxIdle, maxPerHost int, idle time.Duration) *http.Transport {
@@ -356,7 +361,7 @@ func findTagEnd(s string, start int) int {
 const (
 	htmlInjectHead = `    <link rel="icon" type="image/svg+xml" href="/__agy_lan/favicon.svg" sizes="any" /><link rel="icon" type="image/png" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" /><link rel="apple-touch-icon" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" /><meta name="apple-mobile-web-app-capable" content="yes" /><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" /><meta name="apple-mobile-web-app-title" content="Antigravity" />` + "\n" +
 		`    <script>` + injectedBootstrapJS + `</script>` + "\n" +
-		`    <style>html, body { touch-action: manipulation; } html.agy-ios-pwa, html.agy-ios-pwa body { height: 100% !important; height: 100lvh !important; min-height: 100lvh !important; background-color: var(--background, transparent); } html.agy-ios-pwa #root, html.agy-ios-pwa #root .h-\[100dvh\] { height: 100% !important; min-height: 100% !important; } html.agy-ios-pwa :is(.p-2, .pb-4, .pb-6):has([data-testid="agent-input-box"][style*="safe-area-inset-bottom"]) { padding-bottom: 0 !important; } html.agy-ios-pwa [data-testid="agent-input-box"][style*="safe-area-inset-bottom"] { padding-bottom: max(12px, calc(env(safe-area-inset-bottom) - 6px)) !important; }</style>` + "\n" +
+		`    <style>html, body { touch-action: manipulation; } [data-testid="autoscroll-viewport"] { overscroll-behavior-y: none; } [data-sidebar-row-id] { touch-action: pan-y; } html.agy-ios-pwa, html.agy-ios-pwa body { height: 100% !important; height: 100lvh !important; min-height: 100lvh !important; background-color: var(--background, transparent); } html.agy-ios-pwa #root, html.agy-ios-pwa #root .h-\[100dvh\] { height: 100% !important; min-height: 100% !important; } html.agy-ios-pwa :is(.p-2, .pb-4, .pb-6):has([data-testid="agent-input-box"][style*="safe-area-inset-bottom"]) { padding-bottom: 0 !important; } html.agy-ios-pwa [data-testid="agent-input-box"][style*="safe-area-inset-bottom"] { padding-bottom: max(12px, calc(env(safe-area-inset-bottom) - 6px)) !important; }</style>` + "\n" +
 		`    <script src="/__agy_lan/codex-i18n.js?v=`
 	htmlInjectTail = `" defer></script>` + "\n"
 )
@@ -467,6 +472,9 @@ func (p *Proxy) fetchAndCacheAsset(ctx context.Context, u *Upstream, path string
 		} else if err == nil {
 			if (strings.HasSuffix(path, ".css") || path == "/main.js") && bytes.Contains(raw, []byte("fonts.googleapis.com")) {
 				raw = reGoogleFonts.ReplaceAll(raw, nil)
+			}
+			if path == "/main.js" {
+				raw = patchOfficialMainJS(raw)
 			}
 			ct := hdr.Get("Content-Type")
 			if ct == "" {
@@ -663,4 +671,85 @@ func (p *Proxy) handleRPCMux(w http.ResponseWriter, r *http.Request) {
 
 const waitingSplashHTML = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/__agy_lan/favicon.svg" sizes="any"/><link rel="icon" type="image/png" sizes="180x180" href="/__agy_lan/apple-touch-icon.png"/><link rel="apple-touch-icon" sizes="180x180" href="/__agy_lan/apple-touch-icon.png"/><meta http-equiv="refresh" content="3"><title>Antigravity 局域网</title><style>body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#0d0d0f;color:#e4e4e7;font-family:-apple-system,sans-serif;text-align:center;padding:24px}</style></head><body><div><h3>正在连接本机 Antigravity…</h3><p style="color:#a1a1aa;font-size:14px">请确认电脑上的 Antigravity 桌面应用已启动，页面将自动刷新。</p></div></body></html>`
 
-const injectedBootstrapJS = `(()=>{if(typeof crypto!=="undefined"&&typeof crypto.randomUUID!=="function"&&typeof crypto.getRandomValues==="function")try{crypto.randomUUID=()=>([1e7]+-1e3+-4e3+-8e3+-1e11).replace(/[018]/g,c=>(c^crypto.getRandomValues(new Uint8Array(1))[0]&15>>c/4).toString(16));}catch(_){}if(location.pathname==="/onboarding")location.replace("/");const gp=fn=>function(s,u,url){return fn(s,u,typeof url==="string"&&url.includes("/onboarding")?"/":url);};history.pushState=gp(history.pushState.bind(history));history.replaceState=gp(history.replaceState.bind(history));const ua=navigator.userAgent||"",isIOS=/iphone|ipad|ipod/i.test(ua)||(/macintosh/i.test(ua)&&navigator.maxTouchPoints>1),isStandalone=navigator.standalone===true||!!window.matchMedia?.("(display-mode: standalone)").matches;if(navigator.standalone===true||(isIOS&&isStandalone))document.documentElement.classList.add("agy-ios-pwa");if(isStandalone)addEventListener("focusout",()=>setTimeout(()=>{const ae=document.activeElement;if(!ae||(ae.tagName!=="INPUT"&&ae.tagName!=="TEXTAREA"&&!ae.isContentEditable))scrollTo(0,0);},80),true);const blocked=["play.google.com","fonts.googleapis.com","fonts.gstatic.com"],rawFetch=fetch.bind(window);if(navigator.sendBeacon){const rb=navigator.sendBeacon.bind(navigator);navigator.sendBeacon=(u,d)=>(typeof u==="string"&&blocked.some(b=>u.includes(b)))?true:rb(u,d);}const STREAM_RE=/\/exa\.language_server_pb\.[\w.]+\/\w*(Subscribe|Watch|Stream)\w*$/,enc=new TextEncoder(),dec=new TextDecoder(),streams=new Map();let sock=null,sp=null,nextId=1,brokenUntil=0;const frame=(t,id,p)=>{const o=new Uint8Array(5+(p?p.length:0));o[0]=t;new DataView(o.buffer).setUint32(1,id);if(p&&p.length)o.set(p,5);return o;},conn=()=>(sock&&sock.readyState===1)?Promise.resolve(sock):(sp||(sp=new Promise((res,rej)=>{let ok=false;const ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/__agy_lan/rpc-mux");ws.binaryType="arraybuffer";ws.onopen=()=>{ok=true;sock=ws;res(ws);};ws.onmessage=ev=>{const b=new Uint8Array(ev.data);if(b.length<5)return;const t=b[0],id=new DataView(b.buffer,b.byteOffset).getUint32(1),s=streams.get(id);if(!s)return;const pl=b.subarray(5);if(t===4)s.head(JSON.parse(dec.decode(pl)));else if(t===5)s.chunk(pl.slice());else if(t===6){streams.delete(id);s.end();}else if(t===7){streams.delete(id);s.fail(new TypeError(dec.decode(pl)));}};ws.onerror=()=>{if(!ok)rej(new Error("mux error"));};ws.onclose=()=>{if(sock===ws)sock=null;sp=null;if(!ok){rej(new Error("mux closed"));return;}for(const s of streams.values())s.fail(new TypeError("network error"));streams.clear();};}))),readBody=async(i,n)=>{const r=typeof Request!=="undefined"&&i instanceof Request,b=n&&n.body!==undefined?n.body:null;if(b===null)return r?new Uint8Array(await i.clone().arrayBuffer()):new Uint8Array(0);if(typeof b==="string")return enc.encode(b);if(b instanceof ArrayBuffer)return new Uint8Array(b);if(ArrayBuffer.isView(b))return new Uint8Array(b.buffer,b.byteOffset,b.byteLength).slice();return new Uint8Array(await new Response(b).arrayBuffer());},muxFetch=(ws,path,hdrs,bytes,sig)=>new Promise((res,rej)=>{const id=nextId++;let ctrl=null,done=false;const body=new ReadableStream({start(c){ctrl=c;},cancel(){if(!done){done=true;streams.delete(id);try{ws.send(frame(3,id));}catch(_){}}}});streams.set(id,{head(h){res(new Response((h.status===101||h.status===204||h.status===205||h.status===304)?null:body,{status:h.status,headers:h.headers||{}}));},chunk(b){try{ctrl.enqueue(b);}catch(_){}},end(){done=true;try{ctrl.close();}catch(_){}},fail(e){done=true;rej(e);try{ctrl.error(e);}catch(_){}}});if(sig){const ab=()=>{if(done)return;done=true;streams.delete(id);try{ws.send(frame(3,id));}catch(_){}const e=new DOMException("Aborted","AbortError");rej(e);try{ctrl.error(e);}catch(_){}};if(sig.aborted){ab();return;}sig.addEventListener("abort",ab,{once:true});}const meta=enc.encode(JSON.stringify({path,headers:hdrs})),out=new Uint8Array(9+meta.length+bytes.length),dv=new DataView(out.buffer);out[0]=1;dv.setUint32(1,id);dv.setUint32(5,meta.length);out.set(meta,9);out.set(bytes,9+meta.length);try{ws.send(out);}catch(e){streams.delete(id);rej(e);}});window.fetch=async function(i,n){const u=typeof i==="string"?i:(i&&i.url||"");if(u&&blocked.some(b=>u.includes(b)))return new Response("{}",{status:200,headers:{"Content-Type":"application/json"}});try{const r=typeof Request!=="undefined"&&i instanceof Request,m=String((n&&n.method)||(r&&i.method)||"GET").toUpperCase(),url=new URL(u,location.href);if(m==="POST"&&url.origin===location.origin&&STREAM_RE.test(url.pathname)&&Date.now()>=brokenUntil&&typeof WebSocket!=="undefined"){const hdrs={};new Headers((n&&n.headers)||(r?i.headers:undefined)).forEach((v,k)=>{hdrs[k]=v;});return await muxFetch(await conn(),url.pathname,hdrs,await readBody(i,n),(n&&n.signal)||(r?i.signal:undefined));}}catch(_){brokenUntil=Date.now()+3000;}return rawFetch(i,n);};})();`
+func patchOfficialMainJS(raw []byte) []byte {
+	// 1. Re-enable sidebar conversation row drag handler on touch devices (iPadOS).
+	// Touch gesture routing in injectedBootstrapJS ensures vertical touch stays native scroll
+	// while rightward drag bridges cleanly to the official pointer drag & @mention drop flow.
+	sidebarMarker := []byte(`.type==="sidebar-agent"`)
+	for searchFrom := 0; searchFrom < len(raw); {
+		rel := bytes.Index(raw[searchFrom:], sidebarMarker)
+		if rel < 0 {
+			break
+		}
+		anchor := searchFrom + rel
+		winStart := max(0, anchor-180)
+		win := raw[winStart:anchor]
+		if m := reSidebarRowTouchGate.FindSubmatchIndex(win); m != nil {
+			itemVar, getRowVar, argVar := win[m[4]:m[5]], win[m[6]:m[7]], win[m[8]:m[9]]
+			if bytes.Equal(itemVar, argVar) {
+				rep := fmt.Sprintf(`if(%s.type==="row")return %s(%s);`, itemVar, getRowVar, itemVar)
+				raw = replaceSlice(raw, winStart+m[0], winStart+m[1], []byte(rep))
+				break
+			}
+		}
+		searchFrom = anchor + len(sidebarMarker)
+	}
+
+	// 2. Harden official auto-scroll hook (hN) against iOS/iPadOS elastic bounce,
+	// Retina subpixel jitter, and streaming re-engage suppression.
+	scrollMarker := []byte(`scrollToBottomThreshold:`)
+	for searchFrom := 0; searchFrom < len(raw); {
+		rel := bytes.Index(raw[searchFrom:], scrollMarker)
+		if rel < 0 {
+			break
+		}
+		anchor := searchFrom + rel
+		winEnd := min(len(raw), anchor+5000)
+		win := append([]byte(nil), raw[anchor:winEnd]...)
+		changed := false
+		if m := reAutoScrollSnapClamp.FindSubmatchIndex(win); m != nil {
+			vVar, zVar, prevVar, vVar2, uVar, maxVar := win[m[2]:m[3]], win[m[4]:m[5]], win[m[6]:m[7]], win[m[8]:m[9]], win[m[10]:m[11]], win[m[12]:m[13]]
+			if bytes.Equal(vVar, vVar2) {
+				rep := fmt.Sprintf(`behavior:"instant"});%s=Math.max(0,Math.min(%s,%s.scrollTop));%s.current=%s;%s.current=%s;`, vVar, maxVar, zVar, prevVar, vVar, uVar, maxVar)
+				win = replaceSlice(win, m[0], m[1], []byte(rep))
+				changed = true
+			}
+		}
+		if m := reAutoScrollVars.FindSubmatchIndex(win); m != nil {
+			yVar, xVar, uVar, xVar2, xVar3 := win[m[2]:m[3]], win[m[4]:m[5]], win[m[6]:m[7]], win[m[8]:m[9]], win[m[10]:m[11]]
+			if bytes.Equal(xVar, xVar2) && bytes.Equal(xVar, xVar3) {
+				rep := fmt.Sprintf(`var %s=Math.max(0,%s.scrollHeight-%s.clientHeight),%s=Math.max(0,Math.min(%s,%s.scrollTop)),`, uVar, xVar, xVar, yVar, uVar, xVar)
+				win = replaceSlice(win, m[0], m[1], []byte(rep))
+				changed = true
+			}
+		}
+		if im := reAutoScrollInputFn.FindSubmatchIndex(win); im != nil && bytes.Equal(win[im[2]:im[3]], win[im[6]:im[7]]) {
+			inputFn := append([]byte(nil), win[im[4]:im[5]]...)
+			if m := reAutoScrollToggle.FindSubmatchIndex(win); m != nil {
+				ca, ba, ha, da, tVar, gN, xVar, ca2, aa, kVar, fa, tVar2 := win[m[2]:m[3]], win[m[4]:m[5]], win[m[6]:m[7]], win[m[8]:m[9]], win[m[10]:m[11]], win[m[12]:m[13]], win[m[14]:m[15]], win[m[16]:m[17]], win[m[18]:m[19]], win[m[20]:m[21]], win[m[22]:m[23]], win[m[24]:m[25]]
+				if bytes.Equal(ca, ca2) && bytes.Equal(tVar, tVar2) {
+					rep := fmt.Sprintf(`%s<-2&&!%s&&!%s&&!%s&&(!%s||!!(%s()?.y))?(%s.current=!1,%s.delete(%s)):%s>0&&%s&&!%s.current&&(!%s||!!(%s()?.y))&&(%s.current=!0)`,
+						ca, ba, ha, da, aa, inputFn, tVar, gN, xVar, ca, aa, kVar, fa, inputFn, tVar)
+					win = replaceSlice(win, m[0], m[1], []byte(rep))
+					changed = true
+				}
+			}
+		}
+		if changed {
+			raw = replaceSlice(raw, anchor, winEnd, win)
+			break
+		}
+		searchFrom = anchor + len(scrollMarker)
+	}
+	return raw
+}
+
+func replaceSlice(src []byte, start, end int, rep []byte) []byte {
+	out := make([]byte, 0, len(src)-(end-start)+len(rep))
+	out = append(out, src[:start]...)
+	out = append(out, rep...)
+	out = append(out, src[end:]...)
+	return out
+}
+
+const injectedBootstrapJS = `(()=>{if(typeof crypto!=="undefined"&&typeof crypto.randomUUID!=="function"&&typeof crypto.getRandomValues==="function")try{crypto.randomUUID=()=>([1e7]+-1e3+-4e3+-8e3+-1e11).replace(/[018]/g,c=>(c^crypto.getRandomValues(new Uint8Array(1))[0]&15>>c/4).toString(16));}catch(_){}if(location.pathname==="/onboarding")location.replace("/");const gp=fn=>function(s,u,url){return fn(s,u,typeof url==="string"&&url.includes("/onboarding")?"/":url);};history.pushState=gp(history.pushState.bind(history));history.replaceState=gp(history.replaceState.bind(history));const ua=navigator.userAgent||"",isIOS=/iphone|ipad|ipod/i.test(ua)||(/macintosh/i.test(ua)&&navigator.maxTouchPoints>1),isStandalone=navigator.standalone===true||!!window.matchMedia?.("(display-mode: standalone)").matches;if(navigator.standalone===true||(isIOS&&isStandalone))document.documentElement.classList.add("agy-ios-pwa");if(isStandalone)addEventListener("focusout",()=>setTimeout(()=>{const ae=document.activeElement;if(!ae||(ae.tagName!=="INPUT"&&ae.tagName!=="TEXTAREA"&&!ae.isContentEditable))scrollTo(0,0);},80),true);if(typeof PointerEvent!=="undefined"&&(navigator.maxTouchPoints>0||"ontouchstart"in window||isIOS)){const synth=new WeakSet(),noDrag='[data-no-drag],button,input,textarea,[contenteditable="true"]';let drag=null,supUntil=0;const emit=(tgt,type,x,y,btns)=>{const ev=new PointerEvent(type,{bubbles:true,cancelable:true,composed:true,pointerId:1,pointerType:"mouse",isPrimary:true,button:0,buttons:btns,clientX:x,clientY:y});synth.add(ev);tgt.dispatchEvent(ev);},ft=(list,id)=>{for(let i=0;i<list.length;i++)if(list[i].identifier===id)return list[i];return null;};document.addEventListener("pointerdown",e=>{if(e.pointerType==="touch"&&!synth.has(e)&&e.target?.closest?.("[data-sidebar-row-id]")&&!e.target?.closest?.(noDrag))e.stopImmediatePropagation();},true);const eat=e=>{if(drag?.mode==="drag"||Date.now()<supUntil){e.preventDefault();e.stopPropagation();}};document.addEventListener("click",eat,true);document.addEventListener("contextmenu",eat,true);document.addEventListener("touchstart",e=>{if(e.touches.length!==1){if(drag?.mode==="drag"){emit(document.body||window,"pointercancel",drag.lx,drag.ly,0);supUntil=Date.now()+250;}drag=null;return;}const t=e.touches[0],el=e.target,row=el?.closest?.("[data-sidebar-row-id]");if(!row||el?.closest?.(noDrag)||document.querySelector('[role="menu"]'))return;drag={row,id:t.identifier,x0:t.clientX,y0:t.clientY,lx:t.clientX,ly:t.clientY,mode:"pending"};},{capture:true,passive:true});document.addEventListener("touchmove",e=>{if(!drag)return;const t=ft(e.touches,drag.id);if(!t)return;const x=t.clientX,y=t.clientY;drag.lx=x;drag.ly=y;if(drag.mode==="pending"){const dx=x-drag.x0,dy=y-drag.y0,adx=Math.abs(dx),ady=Math.abs(dy);if(ady>=12&&ady>adx*1.45){drag=null;return;}if(dx<=-10&&adx>=ady*1.2){drag=null;return;}if(dx>=12&&dx>=ady*0.75){if(e.cancelable)e.preventDefault();drag.mode="drag";try{window.getSelection()?.removeAllRanges();}catch(_){}emit(drag.row,"pointerdown",drag.x0,drag.y0,1);emit(document.body||window,"pointermove",x,y,1);}return;}if(drag.mode==="drag"){if(e.cancelable)e.preventDefault();emit(document.body||window,"pointermove",x,y,1);}},{capture:true,passive:false});const endT=cancel=>e=>{if(!drag)return;const t=ft(e.changedTouches,drag.id);if(!t)return;const d=drag;drag=null;if(d.mode==="drag"){if(!cancel&&e.cancelable)e.preventDefault();supUntil=Date.now()+250;emit(document.body||window,cancel?"pointercancel":"pointerup",t.clientX,t.clientY,0);}};document.addEventListener("touchend",endT(false),{capture:true,passive:false});document.addEventListener("touchcancel",endT(true),{capture:true,passive:true});}const blocked=["play.google.com","fonts.googleapis.com","fonts.gstatic.com"],rawFetch=fetch.bind(window);if(navigator.sendBeacon){const rb=navigator.sendBeacon.bind(navigator);navigator.sendBeacon=(u,d)=>(typeof u==="string"&&blocked.some(b=>u.includes(b)))?true:rb(u,d);}const STREAM_RE=/\/exa\.language_server_pb\.[\w.]+\/\w*(Subscribe|Watch|Stream)\w*$/,enc=new TextEncoder(),dec=new TextDecoder(),streams=new Map();let sock=null,sp=null,nextId=1,brokenUntil=0;const frame=(t,id,p)=>{const o=new Uint8Array(5+(p?p.length:0));o[0]=t;new DataView(o.buffer).setUint32(1,id);if(p&&p.length)o.set(p,5);return o;},conn=()=>(sock&&sock.readyState===1)?Promise.resolve(sock):(sp||(sp=new Promise((res,rej)=>{let ok=false;const ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/__agy_lan/rpc-mux");ws.binaryType="arraybuffer";ws.onopen=()=>{ok=true;sock=ws;res(ws);};ws.onmessage=ev=>{const b=new Uint8Array(ev.data);if(b.length<5)return;const t=b[0],id=new DataView(b.buffer,b.byteOffset).getUint32(1),s=streams.get(id);if(!s)return;const pl=b.subarray(5);if(t===4)s.head(JSON.parse(dec.decode(pl)));else if(t===5)s.chunk(pl.slice());else if(t===6){streams.delete(id);s.end();}else if(t===7){streams.delete(id);s.fail(new TypeError(dec.decode(pl)));}};ws.onerror=()=>{if(!ok)rej(new Error("mux error"));};ws.onclose=()=>{if(sock===ws)sock=null;sp=null;if(!ok){rej(new Error("mux closed"));return;}for(const s of streams.values())s.fail(new TypeError("network error"));streams.clear();};}))),readBody=async(i,n)=>{const r=typeof Request!=="undefined"&&i instanceof Request,b=n&&n.body!==undefined?n.body:null;if(b===null)return r?new Uint8Array(await i.clone().arrayBuffer()):new Uint8Array(0);if(typeof b==="string")return enc.encode(b);if(b instanceof ArrayBuffer)return new Uint8Array(b);if(ArrayBuffer.isView(b))return new Uint8Array(b.buffer,b.byteOffset,b.byteLength).slice();return new Uint8Array(await new Response(b).arrayBuffer());},muxFetch=(ws,path,hdrs,bytes,sig)=>new Promise((res,rej)=>{const id=nextId++;let ctrl=null,done=false;const body=new ReadableStream({start(c){ctrl=c;},cancel(){if(!done){done=true;streams.delete(id);try{ws.send(frame(3,id));}catch(_){}}}});streams.set(id,{head(h){res(new Response((h.status===101||h.status===204||h.status===205||h.status===304)?null:body,{status:h.status,headers:h.headers||{}}));},chunk(b){try{ctrl.enqueue(b);}catch(_){}},end(){done=true;try{ctrl.close();}catch(_){}},fail(e){done=true;rej(e);try{ctrl.error(e);}catch(_){}}});if(sig){const ab=()=>{if(done)return;done=true;streams.delete(id);try{ws.send(frame(3,id));}catch(_){}const e=new DOMException("Aborted","AbortError");rej(e);try{ctrl.error(e);}catch(_){}};if(sig.aborted){ab();return;}sig.addEventListener("abort",ab,{once:true});}const meta=enc.encode(JSON.stringify({path,headers:hdrs})),out=new Uint8Array(9+meta.length+bytes.length),dv=new DataView(out.buffer);out[0]=1;dv.setUint32(1,id);dv.setUint32(5,meta.length);out.set(meta,9);out.set(bytes,9+meta.length);try{ws.send(out);}catch(e){streams.delete(id);rej(e);}});window.fetch=async function(i,n){const u=typeof i==="string"?i:(i&&i.url||"");if(u&&blocked.some(b=>u.includes(b)))return new Response("{}",{status:200,headers:{"Content-Type":"application/json"}});try{const r=typeof Request!=="undefined"&&i instanceof Request,m=String((n&&n.method)||(r&&i.method)||"GET").toUpperCase(),url=new URL(u,location.href);if(m==="POST"&&url.origin===location.origin&&STREAM_RE.test(url.pathname)&&Date.now()>=brokenUntil&&typeof WebSocket!=="undefined"){const hdrs={};new Headers((n&&n.headers)||(r?i.headers:undefined)).forEach((v,k)=>{hdrs[k]=v;});return await muxFetch(await conn(),url.pathname,hdrs,await readBody(i,n),(n&&n.signal)||(r?i.signal:undefined));}}catch(_){brokenUntil=Date.now()+3000;}return rawFetch(i,n);};})();`

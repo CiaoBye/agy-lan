@@ -278,6 +278,9 @@ func TestTransformOfficialHTML(t *testing.T) {
 		`html.agy-ios-pwa #root, html.agy-ios-pwa #root .h-\[100dvh\]`,
 		`:is(.p-2, .pb-4, .pb-6):has([data-testid="agent-input-box"][style*="safe-area-inset-bottom"])`,
 		`max(12px, calc(env(safe-area-inset-bottom) - 6px))`,
+		`[data-testid="autoscroll-viewport"] { overscroll-behavior-y: none; }`,
+		`[data-sidebar-row-id] { touch-action: pan-y; }`,
+		`[data-sidebar-row-id]`,
 		`focusout`,
 		`scrollTo(0,0)`,
 	} {
@@ -597,4 +600,40 @@ func TestRelayWebSocketAgainstHTTP2Upstream(t *testing.T) {
 		t.Fatalf("expected echoed message %q, got %q", "ping-mendel", string(got))
 	}
 }
+
+func TestPatchOfficialMainJS(t *testing.T) {
+	// Representative minified snippet covering decoy markers + both sidebar touch-drag gating and hN auto-scroll
+	sample := []byte(
+		`if(n?.type==="sidebar-agent")break;var decoy={scrollToBottomThreshold:100};` +
+			`var rw=(0,F.useCallback)(Hb=>{if(!na&&Hb.type==="row")return Jr(Hb);if(!na&&a==="sidebar"&&Hb.type==="sidebar-agent"){return null}});` +
+			`var hN=({threshold:a=25,smoothScroll:b=!1,scrollToBottomThreshold:h=100}={})=>{` +
+			`var O=()=>{var Z=q.current;if(Z){var V=Z.scrollHeight,X=Math.max(0,V-Z.clientHeight);b?Z.scrollTo({top:V,behavior:"smooth"}):Z.scrollTo({top:V,behavior:"instant"});V=Z.scrollTop;v.current=V;u.current=X;}};` +
+			`var V=()=>{var X=q.current;if(X){var Y=X.scrollTop,U=Math.max(0,X.scrollHeight-X.clientHeight),aa=U-Y<=a,ba=U<u.current&&Y>=U-1,ca=Y-v.current,da=nYb(X),ha=!1;` +
+			`if(ca<0&&t.current&&!ba&&!da){ha=X.clientWidth;var fa=ha!==x.current;x.current=ha;if(ha=fa||U<u.current)(fa=dN())&&fa.y?(ha=fa.target,ha=ha instanceof Node&&!lYb(X,ha)?fa.source==="key"&&ha.contains(X):!0):ha=!1,ha=!ha}` +
+			`fa=U-u.current;fa=da||ca>0&&fa>0&&ca<=fa+1||ca<0&&fa<0&&ca>=fa-1;var ea=t.current;y.current===null||ca===0||ba||fa||(y.current=null);` +
+			`ca<0&&!ba&&!ha&&!da?(t.current=!1,gN.delete(X)):ca>0&&aa&&!K.current&&!fa&&(t.current=!0);ea!==t.current&&(M(),G.current?.(t.current));v.current=Y;u.current=U}};};`,
+	)
+
+	patched := string(patchOfficialMainJS(sample))
+	for _, want := range []string{
+		`if(Hb.type==="row")return Jr(Hb);`,
+		`behavior:"instant"});V=Math.max(0,Math.min(X,Z.scrollTop));v.current=V;u.current=X;`,
+		`var U=Math.max(0,X.scrollHeight-X.clientHeight),Y=Math.max(0,Math.min(U,X.scrollTop)),`,
+		`ca<-2&&!ba&&!ha&&!da&&(!aa||!!(dN()?.y))?(t.current=!1,gN.delete(X)):ca>0&&aa&&!K.current&&(!fa||!!(dN()?.y))&&(t.current=!0)`,
+	} {
+		if !strings.Contains(patched, want) {
+			t.Fatalf("patched main.js missing expected fragment %q\ngot: %s", want, patched)
+		}
+	}
+	if strings.Contains(patched, `if(!na&&Hb.type==="row")`) {
+		t.Fatalf("sidebar row touch gate should be removed")
+	}
+
+	// Unrelated JS should pass through untouched
+	unchanged := []byte(`console.log("hello world");`)
+	if got := string(patchOfficialMainJS(unchanged)); got != string(unchanged) {
+		t.Fatalf("expected unrelated JS unchanged, got %q", got)
+	}
+}
+
 
