@@ -618,14 +618,20 @@ func TestPatchOfficialMainJS(t *testing.T) {
 	patched := string(patchOfficialMainJS(sample))
 	for _, want := range []string{
 		`if(Hb.type==="row")return Jr(Hb);`,
-		`behavior:"instant"});V=Math.max(0,Math.min(X,Z.scrollTop));v.current=V;u.current=X;`,
+		`behavior:"instant"});if(!b){Math.abs(Z.scrollTop-X)>1&&(Z.scrollTop=X);`,
+		`requestAnimationFrame(()=>{if(Z.isConnected&&t.current&&!K.current)`,
+		`V=Math.max(0,Math.min(X,Z.scrollTop));v.current=V;u.current=X;`,
 		`var U=Math.max(0,X.scrollHeight-X.clientHeight),Y=Math.max(0,Math.min(U,X.scrollTop)),`,
+		`(fa=dN())&&fa.y&&!((ha=gN.get(X))&&fa.at<=ha.markedAt&&performance.now()-ha.markedAt<=500)?(ha=fa.target,ha=ha instanceof Node&&!lYb(X,ha)?fa.source==="key"&&ha.contains(X):!0):ha=!1,ha=!ha`,
 		`ca<-0.5&&!ba&&!ha&&!da?(t.current=!1,gN.delete(X)):ca>0&&aa&&!K.current&&!fa&&(t.current=!0)`,
 		`if(!(t.current&&!ba&&!ha&&!da&&ca<0&&ca>=-0.5))v.current=Y;`,
 	} {
 		if !strings.Contains(patched, want) {
 			t.Fatalf("patched main.js missing expected fragment %q\ngot: %s", want, patched)
 		}
+	}
+	if strings.Contains(patched, `if(ha=fa||U<u.current)`) {
+		t.Fatalf("input guard should apply to all backward scroll events, not only shrink/resize")
 	}
 	if strings.Contains(patched, `if(!na&&Hb.type==="row")`) {
 		t.Fatalf("sidebar row touch gate should be removed")
@@ -637,19 +643,23 @@ func TestPatchOfficialMainJS(t *testing.T) {
 		t.Fatalf("expected unrelated JS unchanged, got %q", got)
 	}
 
-	// Representative 2.41.x IM hook shape with S(W);T(W); before v.current=W;
+	// Representative 2.41.x IM hook shape with input guard + S(W);T(W); before v.current=W;
 	sample241 := []byte(
 		`var IM=({threshold:a=25,smoothScroll:b=!1,scrollToBottomThreshold:h=100}={})=>{` +
-			`var N=(0,H.useCallback)((Z=!1)=>{var Y=r.current;if(Y){var U=Y.scrollHeight,X=Math.max(0,U-Y.clientHeight),W=Math.min(v.current,Y.scrollTop);b?Y.scrollTo({top:U,behavior:"smooth"}):Y.scrollTo({top:U,behavior:"instant"});U=Y.scrollTop;v.current=U;x.current=X;}},[b]);` +
+			`var N=(0,H.useCallback)((Z=!1)=>{var Y=r.current;if(Y){var U=Y.scrollHeight,X=Math.max(0,U-Y.clientHeight),W=Math.min(v.current,Y.scrollTop);b?Y.scrollTo({top:U,`+"\n"+`behavior:"smooth"}):Y.scrollTo({top:U,behavior:"instant"});U=Y.scrollTop;v.current=U;x.current=X;}},[b]);` +
 			`var U=()=>{var X=r.current;if(X){var W=X.scrollTop,ba=Math.max(0,X.scrollHeight-X.clientHeight),ea=ba-W<=a,aa=ba<x.current&&W>=ba-1,pa=W-v.current,ja=LZb(X),na=!1;` +
+			`if(pa<0&&u.current&&!aa&&!ja){na=X.clientWidth;var la=na!==y.current;y.current=na;if(na=la||ba<x.current)(la=EM())&&la.y?(na=la.target,na=na instanceof Node&&!JZb(X,na)?la.source==="key"&&na.contains(X):!0):na=!1,na=!na}` +
 			`la=ba-x.current;la=ja||pa>0&&la>0&&pa<=la+1||pa<0&&la<0&&pa>=la-1;var ca=u.current;` +
 			`pa<0&&!aa&&!na&&!ja?(u.current=!1,HM.delete(X)):pa>0&&ea&&!L.current&&!la&&(u.current=!0);` +
 			`ca!==u.current&&(M(),F.current?.(u.current));!na||ea||L.current||(N(!0),W=X.scrollTop);S(W);T(W);v.current=W;x.current=ba}};};`,
 	)
 	patched241 := string(patchOfficialMainJS(sample241))
 	for _, want := range []string{
-		`behavior:"instant"});U=Math.max(0,Math.min(X,Y.scrollTop));v.current=U;x.current=X;`,
+		`behavior:"instant"});if(!b){Math.abs(Y.scrollTop-X)>1&&(Y.scrollTop=X);`,
+		`requestAnimationFrame(()=>{if(Y.isConnected&&u.current&&!L.current)`,
+		`U=Math.max(0,Math.min(X,Y.scrollTop));v.current=U;x.current=X;`,
 		`var ba=Math.max(0,X.scrollHeight-X.clientHeight),W=Math.max(0,Math.min(ba,X.scrollTop)),`,
+		`(la=EM())&&la.y&&!((na=HM.get(X))&&la.at<=na.markedAt&&performance.now()-na.markedAt<=500)?(na=la.target,na=na instanceof Node&&!JZb(X,na)?la.source==="key"&&na.contains(X):!0):na=!1,na=!na`,
 		`pa<-0.5&&!aa&&!na&&!ja?(u.current=!1,HM.delete(X)):pa>0&&ea&&!L.current&&!la&&(u.current=!0)`,
 		`;if(!(u.current&&!aa&&!na&&!ja&&pa<0&&pa>=-0.5))v.current=W;x.current=ba`,
 	} {
@@ -657,6 +667,7 @@ func TestPatchOfficialMainJS(t *testing.T) {
 			t.Fatalf("patched 2.41.x main.js missing expected fragment %q\ngot: %s", want, patched241)
 		}
 	}
+	if strings.Contains(patched241, `if(na=la||ba<x.current)`) {
+		t.Fatalf("2.41.x input guard should apply to all backward scroll events, not only shrink/resize")
+	}
 }
-
-

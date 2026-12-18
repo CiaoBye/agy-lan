@@ -31,7 +31,7 @@ import (
 	"time"
 )
 
-const version = "1.2.6"
+const version = "1.2.7"
 
 const (
 	sessionCookieName = "agy_lan_session"

@@ -48,15 +48,16 @@ type Discoverer struct {
 }
 
 var (
-	hdrNoCacheRev         = []string{"no-cache, no-store, must-revalidate"}
-	reGoogleFonts         = regexp.MustCompile(`@import\s+url\(\s*(?:'https://fonts\.googleapis\.com/[^'\r\n]*'|"https://fonts\.googleapis\.com/[^"\r\n]*"|https://fonts\.googleapis\.com/[^)\s\r\n]*)\s*\)\s*;?`)
-	reValidRPCPath        = regexp.MustCompile(`^/exa\.language_server_pb\.[A-Za-z0-9_.]+/[A-Za-z0-9_]+$`)
-	reSidebarRowTouchGate = regexp.MustCompile(`if\(!([A-Za-z_$][\w$]*)&&([A-Za-z_$][\w$]*)\.type==="row"\)return ([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*)\);`)
-	reAutoScrollVars      = regexp.MustCompile(`var ([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.scrollTop,\s*([A-Za-z_$][\w$]*)=Math\.max\(0,\s*([A-Za-z_$][\w$]*)\.scrollHeight-([A-Za-z_$][\w$]*)\.clientHeight\),`)
-	reAutoScrollToggle    = regexp.MustCompile(`([A-Za-z_$][\w$]*)<0&&!([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)\?\(([A-Za-z_$][\w$]*)\.current=!1,\s*([A-Za-z_$][\w$]*)\.delete\(([A-Za-z_$][\w$]*)\)\):([A-Za-z_$][\w$]*)>0&&([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)\.current&&!([A-Za-z_$][\w$]*)&&\(([A-Za-z_$][\w$]*)\.current=!0\)`)
-	reAutoScrollSnapClamp = regexp.MustCompile(`behavior:"instant"\}\);([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.scrollTop;([A-Za-z_$][\w$]*)\.current=([A-Za-z_$][\w$]*);([A-Za-z_$][\w$]*)\.current=([A-Za-z_$][\w$]*);`)
-	staticCachePath       = map[string]bool{"/main.js": true, "/jetbox.css": true, "/compiled_tailwind.css": true, "/prism_bundle.js": true, "/diff_worker.js": true, "/audio_processor.js": true, "/icon.png": true}
-	muxBufPool            = sync.Pool{New: func() any { return make([]byte, 32*1024) }}
+	hdrNoCacheRev          = []string{"no-cache, no-store, must-revalidate"}
+	reGoogleFonts          = regexp.MustCompile(`@import\s+url\(\s*(?:'https://fonts\.googleapis\.com/[^'\r\n]*'|"https://fonts\.googleapis\.com/[^"\r\n]*"|https://fonts\.googleapis\.com/[^)\s\r\n]*)\s*\)\s*;?`)
+	reValidRPCPath         = regexp.MustCompile(`^/exa\.language_server_pb\.[A-Za-z0-9_.]+/[A-Za-z0-9_]+$`)
+	reSidebarRowTouchGate  = regexp.MustCompile(`if\(!([A-Za-z_$][\w$]*)&&([A-Za-z_$][\w$]*)\.type==="row"\)return ([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*)\);`)
+	reAutoScrollVars       = regexp.MustCompile(`var ([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.scrollTop,\s*([A-Za-z_$][\w$]*)=Math\.max\(0,\s*([A-Za-z_$][\w$]*)\.scrollHeight-([A-Za-z_$][\w$]*)\.clientHeight\),`)
+	reAutoScrollInputGuard = regexp.MustCompile(`if\(([A-Za-z_$][\w$]*)=[A-Za-z_$][\w$]*\|\|[A-Za-z_$][\w$]*<[A-Za-z_$][\w$]*\.current\)\(([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\(\)\)&&([A-Za-z_$][\w$]*)\.y\?\(([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.target,([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*) instanceof Node&&!([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)\?([A-Za-z_$][\w$]*)\.source==="key"&&([A-Za-z_$][\w$]*)\.contains\(([A-Za-z_$][\w$]*)\):!0\):([A-Za-z_$][\w$]*)=!1,([A-Za-z_$][\w$]*)=!([A-Za-z_$][\w$]*)`)
+	reAutoScrollToggle     = regexp.MustCompile(`([A-Za-z_$][\w$]*)<0&&!([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)\?\(([A-Za-z_$][\w$]*)\.current=!1,\s*([A-Za-z_$][\w$]*)\.delete\(([A-Za-z_$][\w$]*)\)\):([A-Za-z_$][\w$]*)>0&&([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)\.current&&!([A-Za-z_$][\w$]*)&&\(([A-Za-z_$][\w$]*)\.current=!0\)`)
+	reAutoScrollSnapClamp  = regexp.MustCompile(`([A-Za-z_$][\w$]*)\?[A-Za-z_$][\w$]*\.scrollTo\(\{top:\s*[A-Za-z_$][\w$]*,\s*behavior:"smooth"\}\):\s*[A-Za-z_$][\w$]*\.scrollTo\(\{top:\s*[A-Za-z_$][\w$]*,\s*behavior:"instant"\}\);([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.scrollTop;([A-Za-z_$][\w$]*)\.current=([A-Za-z_$][\w$]*);([A-Za-z_$][\w$]*)\.current=([A-Za-z_$][\w$]*);`)
+	staticCachePath        = map[string]bool{"/main.js": true, "/jetbox.css": true, "/compiled_tailwind.css": true, "/prism_bundle.js": true, "/diff_worker.js": true, "/audio_processor.js": true, "/icon.png": true}
+	muxBufPool             = sync.Pool{New: func() any { return make([]byte, 32*1024) }}
 )
 
 func newLoopbackTransport(maxIdle, maxPerHost int, idle time.Duration) *http.Transport {
@@ -706,10 +707,39 @@ func patchOfficialMainJS(raw []byte) []byte {
 		winEnd := min(len(raw), anchor+5000)
 		win := append([]byte(nil), raw[anchor:winEnd]...)
 		changed := false
+		// Capture follow/disable refs and mark-map from toggle plus input/contains helpers first,
+		// so both the scroll handler guard and instant-scroll fallback share exact minified names.
+		var tVar, kVar, hmVar, inputFn, containsFn string
+		if m := reAutoScrollToggle.FindSubmatchIndex(win); m != nil {
+			tVar = string(win[m[10]:m[11]])
+			hmVar = string(win[m[12]:m[13]])
+			kVar = string(win[m[20]:m[21]])
+		}
+		if gm := reAutoScrollInputGuard.FindSubmatchIndex(win); gm != nil {
+			naVar := win[gm[2]:gm[3]]
+			laVar := win[gm[4]:gm[5]]
+			if bytes.Equal(laVar, win[gm[8]:gm[9]]) && bytes.Equal(naVar, win[gm[10]:gm[11]]) && bytes.Equal(laVar, win[gm[12]:gm[13]]) &&
+				bytes.Equal(naVar, win[gm[14]:gm[15]]) && bytes.Equal(naVar, win[gm[16]:gm[17]]) &&
+				bytes.Equal(naVar, win[gm[22]:gm[23]]) && bytes.Equal(win[gm[20]:gm[21]], win[gm[28]:gm[29]]) &&
+				bytes.Equal(laVar, win[gm[24]:gm[25]]) && bytes.Equal(naVar, win[gm[26]:gm[27]]) &&
+				bytes.Equal(naVar, win[gm[30]:gm[31]]) && bytes.Equal(naVar, win[gm[32]:gm[33]]) && bytes.Equal(naVar, win[gm[34]:gm[35]]) {
+				inputFn = string(win[gm[6]:gm[7]])
+				containsFn = string(win[gm[18]:gm[19]])
+			}
+		}
 		if m := reAutoScrollSnapClamp.FindSubmatchIndex(win); m != nil {
-			vVar, zVar, prevVar, vVar2, uVar, maxVar := win[m[2]:m[3]], win[m[4]:m[5]], win[m[6]:m[7]], win[m[8]:m[9]], win[m[10]:m[11]], win[m[12]:m[13]]
+			smoothVar, vVar, zVar, prevVar, vVar2, uVar, maxVar := win[m[2]:m[3]], win[m[4]:m[5]], win[m[6]:m[7]], win[m[8]:m[9]], win[m[10]:m[11]], win[m[12]:m[13]], win[m[14]:m[15]]
 			if bytes.Equal(vVar, vVar2) {
-				rep := fmt.Sprintf(`behavior:"instant"});%s=Math.max(0,Math.min(%s,%s.scrollTop));%s.current=%s;%s.current=%s;`, vVar, maxVar, zVar, prevVar, vVar, uVar, maxVar)
+				prefixEnd := bytes.Index(win[m[0]:m[1]], []byte(`behavior:"instant"});`)) + len(`behavior:"instant"});`)
+				prefix := win[m[0] : m[0]+prefixEnd]
+				fallback := ""
+				if tVar != "" && kVar != "" && inputFn != "" && containsFn != "" && hmVar != "" {
+					fallback = fmt.Sprintf(`if(!%s){Math.abs(%s.scrollTop-%s)>1&&(%s.scrollTop=%s);Math.abs(%s.scrollTop-%s)>1&&typeof requestAnimationFrame==="function"&&requestAnimationFrame(()=>{if(%s.isConnected&&%s.current&&!%s.current){var _e=%s(),_h=%s.get(%s);if(!(_e&&_e.y&&(!_h||_e.at>_h.markedAt)&&(_e.target instanceof Node&&!%s(%s,_e.target)?_e.source==="key"&&_e.target.contains(%s):!0))){var _m=Math.max(0,%s.scrollHeight-%s.clientHeight),_p=Math.min(%s.current,%s.scrollTop);%s.scrollTo({top:%s.scrollHeight,behavior:"instant"});Math.abs(%s.scrollTop-_m)>1&&(%s.scrollTop=_m);var _n=Math.max(0,Math.min(_m,%s.scrollTop));%s.current=_n;%s.current=_m;_m>_p+.5&&%s.set(%s,{minTop:_p,targetTop:_n!==_p?_n:_m,smooth:!1,markedAt:performance.now()})}}})}`,
+						smoothVar, zVar, maxVar, zVar, maxVar, zVar, maxVar,
+						zVar, tVar, kVar, inputFn, hmVar, zVar, containsFn, zVar, zVar,
+						zVar, zVar, prevVar, zVar, zVar, zVar, zVar, zVar, zVar, prevVar, uVar, hmVar, zVar)
+				}
+				rep := fmt.Sprintf(`%s%s%s=Math.max(0,Math.min(%s,%s.scrollTop));%s.current=%s;%s.current=%s;`, prefix, fallback, vVar, maxVar, zVar, prevVar, vVar, uVar, maxVar)
 				win = replaceSlice(win, m[0], m[1], []byte(rep))
 				changed = true
 			}
@@ -723,6 +753,17 @@ func patchOfficialMainJS(raw []byte) []byte {
 				win = replaceSlice(win, m[0], m[1], []byte(rep))
 				changed = true
 			}
+		}
+		// Require a real vertical user gesture targeting the viewport (and newer than the latest
+		// programmatic jump) on ALL backward scroll events while following, not only on shrink/resize.
+		// Without this, iOS WebKit stale compositor scroll events or subpixel rounding kill auto-scroll
+		// during initial conversation load and strand the user near the top.
+		if gm := reAutoScrollInputGuard.FindSubmatchIndex(win); gm != nil && inputFn != "" && containsFn != "" && hmVar != "" {
+			naVar, laVar, xVar := win[gm[2]:gm[3]], win[gm[4]:gm[5]], win[gm[20]:gm[21]]
+			guardRep := fmt.Sprintf(`(%s=%s())&&%s.y&&!((%s=%s.get(%s))&&%s.at<=%s.markedAt&&performance.now()-%s.markedAt<=500)?(%s=%s.target,%s=%s instanceof Node&&!%s(%s,%s)?%s.source==="key"&&%s.contains(%s):!0):%s=!1,%s=!%s`,
+				laVar, inputFn, laVar, naVar, hmVar, xVar, laVar, naVar, naVar, naVar, laVar, naVar, naVar, containsFn, xVar, naVar, laVar, naVar, xVar, naVar, naVar, naVar)
+			win = replaceSlice(win, gm[0], gm[1], []byte(guardRep))
+			changed = true
 		}
 		if m := reAutoScrollToggle.FindSubmatchIndex(win); m != nil {
 			ca, ba, ha, da, tVar, gN, xVar, ca2, aa, kVar, fa, tVar2 := win[m[2]:m[3]], win[m[4]:m[5]], win[m[6]:m[7]], win[m[8]:m[9]], win[m[10]:m[11]], win[m[12]:m[13]], win[m[14]:m[15]], win[m[16]:m[17]], win[m[18]:m[19]], win[m[20]:m[21]], win[m[22]:m[23]], win[m[24]:m[25]]
