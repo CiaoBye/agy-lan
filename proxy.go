@@ -30,12 +30,25 @@ import (
 type Upstream struct {
 	PID       int    `json:"pid"`
 	Port      int    `json:"port"`
+	Scheme    string `json:"scheme,omitempty"`
 	CSRFToken string `json:"-"`
 	Version   string `json:"version,omitempty"`
 	Source    string `json:"source,omitempty"`
 }
 
-func (u *Upstream) BaseURL() string { return fmt.Sprintf("https://127.0.0.1:%d", u.Port) }
+func (u *Upstream) scheme() string {
+	if u.Scheme == "http" {
+		return "http"
+	}
+	return "https"
+}
+func (u *Upstream) wsScheme() string {
+	if u.scheme() == "http" {
+		return "ws"
+	}
+	return "wss"
+}
+func (u *Upstream) BaseURL() string { return fmt.Sprintf("%s://127.0.0.1:%d", u.scheme(), u.Port) }
 
 type Discoverer struct {
 	daemonDirs []string
@@ -52,10 +65,11 @@ var (
 	reGoogleFonts          = regexp.MustCompile(`@import\s+url\(\s*(?:'https://fonts\.googleapis\.com/[^'\r\n]*'|"https://fonts\.googleapis\.com/[^"\r\n]*"|https://fonts\.googleapis\.com/[^)\s\r\n]*)\s*\)\s*;?`)
 	reValidRPCPath         = regexp.MustCompile(`^/exa\.language_server_pb\.[A-Za-z0-9_.]+/[A-Za-z0-9_]+$`)
 	reSidebarRowTouchGate  = regexp.MustCompile(`if\(!([A-Za-z_$][\w$]*)&&([A-Za-z_$][\w$]*)\.type==="row"\)return ([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*)\);`)
-	reAutoScrollVars       = regexp.MustCompile(`var ([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.scrollTop,\s*([A-Za-z_$][\w$]*)=Math\.max\(0,\s*([A-Za-z_$][\w$]*)\.scrollHeight-([A-Za-z_$][\w$]*)\.clientHeight\),`)
-	reAutoScrollInputGuard = regexp.MustCompile(`if\(([A-Za-z_$][\w$]*)=[A-Za-z_$][\w$]*\|\|[A-Za-z_$][\w$]*<[A-Za-z_$][\w$]*\.current\)\(([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\(\)\)&&([A-Za-z_$][\w$]*)\.y\?\(([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.target,([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*) instanceof Node&&!([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)\?([A-Za-z_$][\w$]*)\.source==="key"&&([A-Za-z_$][\w$]*)\.contains\(([A-Za-z_$][\w$]*)\):!0\):([A-Za-z_$][\w$]*)=!1,([A-Za-z_$][\w$]*)=!([A-Za-z_$][\w$]*)`)
-	reAutoScrollToggle     = regexp.MustCompile(`([A-Za-z_$][\w$]*)<0&&!([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)\?\(([A-Za-z_$][\w$]*)\.current=!1,\s*([A-Za-z_$][\w$]*)\.delete\(([A-Za-z_$][\w$]*)\)\):([A-Za-z_$][\w$]*)>0&&([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)\.current&&!([A-Za-z_$][\w$]*)&&\(([A-Za-z_$][\w$]*)\.current=!0\)`)
-	reAutoScrollSnapClamp  = regexp.MustCompile(`([A-Za-z_$][\w$]*)\?[A-Za-z_$][\w$]*\.scrollTo\(\{top:\s*[A-Za-z_$][\w$]*,\s*behavior:"smooth"\}\):\s*[A-Za-z_$][\w$]*\.scrollTo\(\{top:\s*[A-Za-z_$][\w$]*,\s*behavior:"instant"\}\);([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.scrollTop;([A-Za-z_$][\w$]*)\.current=([A-Za-z_$][\w$]*);([A-Za-z_$][\w$]*)\.current=([A-Za-z_$][\w$]*);`)
+	reAutoScrollVars        = regexp.MustCompile(`var ([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.scrollTop,\s*([A-Za-z_$][\w$]*)=Math\.max\(0,\s*([A-Za-z_$][\w$]*)\.scrollHeight-([A-Za-z_$][\w$]*)\.clientHeight\),`)
+	reAutoScrollVarsClamped = regexp.MustCompile(`([A-Za-z_$][\w$]*)=Math\.max\(0,\s*([A-Za-z_$][\w$]*)\.scrollHeight-[A-Za-z_$][\w$]*\),\s*([A-Za-z_$][\w$]*)=[A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*),\s*([A-Za-z_$][\w$]*)\),`)
+	reAutoScrollInputGuard  = regexp.MustCompile(`if\(([A-Za-z_$][\w$]*)=[A-Za-z_$][\w$]*\|\|\s*(?:[A-Za-z_$][\w$]*\|\|\s*)*[A-Za-z_$][\w$]*<[A-Za-z_$][\w$]*\.current\)\(([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\(\)\)&&([A-Za-z_$][\w$]*)\.y\?\(([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.target,([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*) instanceof Node&&!([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)\?([A-Za-z_$][\w$]*)\.source==="key"&&([A-Za-z_$][\w$]*)\.contains\(([A-Za-z_$][\w$]*)\):!0\):([A-Za-z_$][\w$]*)=!1,([A-Za-z_$][\w$]*)=!([A-Za-z_$][\w$]*)`)
+	reAutoScrollToggle      = regexp.MustCompile(`([A-Za-z_$][\w$]*)<0&&!([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)\?\(([A-Za-z_$][\w$]*)\.current=!1,\s*([A-Za-z_$][\w$]*)\.delete\(([A-Za-z_$][\w$]*)\)\):([A-Za-z_$][\w$]*)>0&&([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)\.current&&!([A-Za-z_$][\w$]*)&&\(([A-Za-z_$][\w$]*)\.current=!0\)`)
+	reAutoScrollSnapClamp   = regexp.MustCompile(`([A-Za-z_$][\w$]*)\?[A-Za-z_$][\w$]*\.scrollTo\(\{top:\s*[A-Za-z_$][\w$]*,\s*behavior:"smooth"\}\):\s*[A-Za-z_$][\w$]*\.scrollTo\(\{top:\s*[A-Za-z_$][\w$]*,\s*behavior:"instant"\}\);([A-Za-z_$][\w$]*)=(?:([A-Za-z_$][\w$]*)\.scrollTop|[A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*),\s*([A-Za-z_$][\w$]*)\));([A-Za-z_$][\w$]*)\.current=([A-Za-z_$][\w$]*);([A-Za-z_$][\w$]*)\.current=([A-Za-z_$][\w$]*);`)
 	staticCachePath        = map[string]bool{"/main.js": true, "/jetbox.css": true, "/compiled_tailwind.css": true, "/prism_bundle.js": true, "/diff_worker.js": true, "/audio_processor.js": true, "/icon.png": true}
 	muxBufPool             = sync.Pool{New: func() any { return make([]byte, 32*1024) }}
 )
@@ -122,16 +136,23 @@ func (d *Discoverer) Scan() *Upstream {
 	})
 	for _, c := range cands {
 		var df struct {
-			PID, HTTPSPort       int
-			LSVersion, CSRFToken string
+			PID, HTTPSPort, HTTPPort int
+			LSVersion, CSRFToken     string
 		}
-		if readJSONFile(c.path, &df) == nil && df.HTTPSPort > 0 && df.HTTPSPort <= 65535 && d.verifyInstance(df.HTTPSPort, df.CSRFToken) {
-			up := &Upstream{PID: df.PID, Port: df.HTTPSPort, CSRFToken: df.CSRFToken, Version: df.LSVersion, Source: c.name}
-			d.setCurrent(up)
-			return up
+		if readJSONFile(c.path, &df) == nil {
+			for _, ep := range [2]struct {
+				scheme string
+				port   int
+			}{{"https", df.HTTPSPort}, {"http", df.HTTPPort}} {
+				if ep.port > 0 && ep.port <= 65535 && d.verifyInstance(ep.scheme, ep.port, df.CSRFToken) {
+					up := &Upstream{PID: df.PID, Port: ep.port, Scheme: ep.scheme, CSRFToken: df.CSRFToken, Version: df.LSVersion, Source: c.name}
+					d.setCurrent(up)
+					return up
+				}
+			}
 		}
 	}
-	if curr := d.cur.Load(); curr != nil && d.verifyInstance(curr.Port, curr.CSRFToken) {
+	if curr := d.cur.Load(); curr != nil && d.verifyInstance(curr.scheme(), curr.Port, curr.CSRFToken) {
 		return curr
 	}
 	d.setCurrent(nil)
@@ -139,12 +160,12 @@ func (d *Discoverer) Scan() *Upstream {
 }
 
 func (d *Discoverer) setCurrent(next *Upstream) {
-	if prev := d.cur.Load(); (prev == nil) == (next == nil) && (prev == nil || (prev.Port == next.Port && prev.CSRFToken == next.CSRFToken && prev.PID == next.PID)) {
+	if prev := d.cur.Load(); (prev == nil) == (next == nil) && (prev == nil || (prev.Port == next.Port && prev.scheme() == next.scheme() && prev.CSRFToken == next.CSRFToken && prev.PID == next.PID)) {
 		return
 	}
 	d.cur.Store(next)
 	if next != nil {
-		log.Printf("[agy-lan] connected to Antigravity %s (pid=%d port=%d)", next.Version, next.PID, next.Port)
+		log.Printf("[agy-lan] connected to Antigravity %s (pid=%d %s)", next.Version, next.PID, next.BaseURL())
 	} else {
 		log.Printf("[agy-lan] waiting for Antigravity desktop instance...")
 	}
@@ -153,7 +174,7 @@ func (d *Discoverer) setCurrent(next *Upstream) {
 	}
 }
 
-func (d *Discoverer) verifyInstance(port int, token string) bool {
+func (d *Discoverer) verifyInstance(scheme string, port int, token string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	okCh := make(chan bool, 2)
@@ -161,8 +182,9 @@ func (d *Discoverer) verifyInstance(port int, token string) bool {
 		code, _, data, err := httpDoRead(ctx, d.client, method, u, body, hdrs, 4096)
 		okCh <- err == nil && code == http.StatusOK && (len(marker) == 0 || bytes.Contains(data, marker))
 	}
-	go probe(http.MethodPost, fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetStatus", port), bytes.NewBufferString("{}"), map[string]string{"Content-Type": "application/json", "Connect-Protocol-Version": "1", "x-codeium-csrf-token": token}, nil)
-	go probe(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/", port), nil, nil, []byte("__APP_CONFIG__"))
+	base := fmt.Sprintf("%s://127.0.0.1:%d", scheme, port)
+	go probe(http.MethodPost, base+"/exa.language_server_pb.LanguageServerService/GetStatus", bytes.NewBufferString("{}"), map[string]string{"Content-Type": "application/json", "Connect-Protocol-Version": "1", "x-codeium-csrf-token": token}, nil)
+	go probe(http.MethodGet, base+"/", nil, nil, []byte("__APP_CONFIG__"))
 	return <-okCh && <-okCh
 }
 
@@ -171,6 +193,7 @@ type cachedAsset struct {
 	raw, gz                 []byte
 }
 type indexCacheEntry struct {
+	scheme                    string
 	port                      int
 	token                     string
 	bundle                    *i18nBundle
@@ -178,26 +201,28 @@ type indexCacheEntry struct {
 	rawLen, gzLen, csrfCookie []string
 }
 type rpCache struct {
-	port  int
-	token string
-	rp    *httputil.ReverseProxy
+	scheme string
+	port   int
+	token  string
+	rp     *httputil.ReverseProxy
 }
 type Proxy struct {
-	disc       *Discoverer
-	codex      *CodexI18n
-	transport  *http.Transport
-	httpClient *http.Client
-	muxClient  *http.Client
-	wsUpgrader websocket.Upgrader
-	wsDialer   websocket.Dialer
-	activeWS   atomic.Int64
-	indexPtr   atomic.Pointer[indexCacheEntry]
-	rpPtr      atomic.Pointer[rpCache]
-	cacheMu    sync.RWMutex
-	cachePort  int
-	cacheToken string
-	assets     map[string]*cachedAsset
-	inflight   map[string]chan struct{}
+	disc        *Discoverer
+	codex       *CodexI18n
+	transport   *http.Transport
+	httpClient  *http.Client
+	muxClient   *http.Client
+	wsUpgrader  websocket.Upgrader
+	wsDialer    websocket.Dialer
+	activeWS    atomic.Int64
+	indexPtr    atomic.Pointer[indexCacheEntry]
+	rpPtr       atomic.Pointer[rpCache]
+	cacheMu     sync.RWMutex
+	cacheScheme string
+	cachePort   int
+	cacheToken  string
+	assets      map[string]*cachedAsset
+	inflight    map[string]chan struct{}
 }
 
 func NewProxy(disc *Discoverer, codex *CodexI18n) *Proxy {
@@ -216,7 +241,7 @@ func (p *Proxy) OnUpstreamChange(u *Upstream) {
 	p.indexPtr.Store(nil)
 	p.rpPtr.Store(nil)
 	p.cacheMu.Lock()
-	p.cachePort, p.cacheToken, p.assets = 0, "", make(map[string]*cachedAsset)
+	p.cacheScheme, p.cachePort, p.cacheToken, p.assets = "", 0, "", make(map[string]*cachedAsset)
 	p.cacheMu.Unlock()
 	if u != nil && u.Port > 0 {
 		go p.codex.Bundle()
@@ -296,7 +321,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) getReverseProxy(u *Upstream) *httputil.ReverseProxy {
-	if cur := p.rpPtr.Load(); cur != nil && cur.port == u.Port && cur.token == u.CSRFToken {
+	sc := u.scheme()
+	if cur := p.rpPtr.Load(); cur != nil && cur.scheme == sc && cur.port == u.Port && cur.token == u.CSRFToken {
 		return cur.rp
 	}
 	base, tok := u.BaseURL(), u.CSRFToken
@@ -317,13 +343,14 @@ func (p *Proxy) getReverseProxy(u *Upstream) *httputil.ReverseProxy {
 			http.Error(rw, "upstream proxy error: "+err.Error(), http.StatusBadGateway)
 		},
 	}
-	p.rpPtr.Store(&rpCache{u.Port, u.CSRFToken, rp})
+	p.rpPtr.Store(&rpCache{sc, u.Port, u.CSRFToken, rp})
 	return rp
 }
 
 func (p *Proxy) serveIndex(w http.ResponseWriter, r *http.Request, u *Upstream) {
+	sc := u.scheme()
 	cb, idx := p.codex.Bundle(), p.indexPtr.Load()
-	if idx == nil || idx.port != u.Port || idx.token != u.CSRFToken || idx.bundle != cb {
+	if idx == nil || idx.scheme != sc || idx.port != u.Port || idx.token != u.CSRFToken || idx.bundle != cb {
 		_, _, body, err := p.upGet(r.Context(), u, "/", 4<<20)
 		if err != nil {
 			go p.disc.Scan()
@@ -336,7 +363,7 @@ func (p *Proxy) serveIndex(w http.ResponseWriter, r *http.Request, u *Upstream) 
 		if u.CSRFToken != "" {
 			cookie = []string{"csrfToken=" + u.CSRFToken + "; Path=/; SameSite=Lax"}
 		}
-		idx = &indexCacheEntry{u.Port, u.CSRFToken, cb, raw, gz, []string{strconv.Itoa(len(raw))}, []string{strconv.Itoa(len(gz))}, cookie}
+		idx = &indexCacheEntry{sc, u.Port, u.CSRFToken, cb, raw, gz, []string{strconv.Itoa(len(raw))}, []string{strconv.Itoa(len(gz))}, cookie}
 		p.indexPtr.Store(idx)
 	}
 	if len(idx.csrfCookie) > 0 {
@@ -439,10 +466,11 @@ func transformOfficialHTML(htmlStr, csrfToken, codexTag, htmlLang string) []byte
 }
 
 func (p *Proxy) fetchAndCacheAsset(ctx context.Context, u *Upstream, path string) (*cachedAsset, error) {
+	sc := u.scheme()
 	for {
 		p.cacheMu.RLock()
 		var a *cachedAsset
-		if p.cachePort == u.Port && p.cacheToken == u.CSRFToken {
+		if p.cacheScheme == sc && p.cachePort == u.Port && p.cacheToken == u.CSRFToken {
 			a = p.assets[path]
 		}
 		p.cacheMu.RUnlock()
@@ -450,8 +478,8 @@ func (p *Proxy) fetchAndCacheAsset(ctx context.Context, u *Upstream, path string
 			return a, nil
 		}
 		p.cacheMu.Lock()
-		if p.cachePort != u.Port || p.cacheToken != u.CSRFToken {
-			p.cachePort, p.cacheToken, p.assets = u.Port, u.CSRFToken, make(map[string]*cachedAsset)
+		if p.cacheScheme != sc || p.cachePort != u.Port || p.cacheToken != u.CSRFToken {
+			p.cacheScheme, p.cachePort, p.cacheToken, p.assets = sc, u.Port, u.CSRFToken, make(map[string]*cachedAsset)
 		} else if a = p.assets[path]; a != nil {
 			p.cacheMu.Unlock()
 			return a, nil
@@ -490,7 +518,7 @@ func (p *Proxy) fetchAndCacheAsset(ctx context.Context, u *Upstream, path string
 		}
 		p.cacheMu.Lock()
 		delete(p.inflight, path)
-		if err == nil && p.cachePort == u.Port && p.cacheToken == u.CSRFToken && len(p.assets) < 128 {
+		if err == nil && p.cacheScheme == sc && p.cachePort == u.Port && p.cacheToken == u.CSRFToken && len(p.assets) < 128 {
 			p.assets[path] = asset
 		}
 		close(ch)
@@ -511,7 +539,7 @@ func (p *Proxy) relayWebSocket(w http.ResponseWriter, r *http.Request, u *Upstre
 	if proto := r.Header.Get("Sec-WebSocket-Protocol"); proto != "" {
 		hdr.Set("Sec-WebSocket-Protocol", proto)
 	}
-	uc, _, err := p.wsDialer.DialContext(r.Context(), fmt.Sprintf("wss://127.0.0.1:%d%s", u.Port, r.URL.RequestURI()), hdr)
+	uc, _, err := p.wsDialer.DialContext(r.Context(), fmt.Sprintf("%s://127.0.0.1:%d%s", u.wsScheme(), u.Port, r.URL.RequestURI()), hdr)
 	if err != nil {
 		log.Printf("[agy-lan] upstream ws dial failed (%s): %v", r.URL.Path, err)
 		return
@@ -728,8 +756,16 @@ func patchOfficialMainJS(raw []byte) []byte {
 			}
 		}
 		if m := reAutoScrollSnapClamp.FindSubmatchIndex(win); m != nil {
-			smoothVar, vVar, zVar, prevVar, vVar2, uVar, maxVar := win[m[2]:m[3]], win[m[4]:m[5]], win[m[6]:m[7]], win[m[8]:m[9]], win[m[10]:m[11]], win[m[12]:m[13]], win[m[14]:m[15]]
-			if bytes.Equal(vVar, vVar2) {
+			smoothVar, vVar, prevVar, vVar2, uVar, maxVar := win[m[2]:m[3]], win[m[4]:m[5]], win[m[12]:m[13]], win[m[14]:m[15]], win[m[16]:m[17]], win[m[18]:m[19]]
+			var zVar []byte
+			clampedOK := true
+			if m[6] >= 0 {
+				zVar = win[m[6]:m[7]]
+			} else if m[8] >= 0 && m[10] >= 0 {
+				zVar = win[m[8]:m[9]]
+				clampedOK = bytes.Equal(win[m[10]:m[11]], maxVar)
+			}
+			if bytes.Equal(vVar, vVar2) && len(zVar) > 0 && clampedOK {
 				prefixEnd := bytes.Index(win[m[0]:m[1]], []byte(`behavior:"instant"});`)) + len(`behavior:"instant"});`)
 				prefix := win[m[0] : m[0]+prefixEnd]
 				fallback := ""
@@ -752,6 +788,11 @@ func patchOfficialMainJS(raw []byte) []byte {
 				rep := fmt.Sprintf(`var %s=Math.max(0,%s.scrollHeight-%s.clientHeight),%s=Math.max(0,Math.min(%s,%s.scrollTop)),`, uVar, xVar, xVar, yVar, uVar, xVar)
 				win = replaceSlice(win, m[0], m[1], []byte(rep))
 				changed = true
+			}
+		} else if m := reAutoScrollVarsClamped.FindSubmatchIndex(win); m != nil {
+			maxVar, elVar, topVar, elArg, maxArg := win[m[2]:m[3]], win[m[4]:m[5]], win[m[6]:m[7]], win[m[8]:m[9]], win[m[10]:m[11]]
+			if bytes.Equal(elVar, elArg) && bytes.Equal(maxVar, maxArg) {
+				yVar = append([]byte(nil), topVar...)
 			}
 		}
 		// Require a real vertical user gesture targeting the viewport (and newer than the latest

@@ -670,4 +670,142 @@ func TestPatchOfficialMainJS(t *testing.T) {
 	if strings.Contains(patched241, `if(na=la||ba<x.current)`) {
 		t.Fatalf("2.41.x input guard should apply to all backward scroll events, not only shrink/resize")
 	}
+
+	// Representative 2.42.x nO hook shape with lO(el,max) clamp helper + clientHeight growth guard
+	sample242 := []byte(
+		`var nO=({threshold:a=25,smoothScroll:b=!1,scrollToBottomThreshold:h=100}={})=>{` +
+			`var Q=(0,H.useCallback)((V=!1)=>{var Y=r.current;if(Y){var W=Y.scrollHeight,ba=Y.clientHeight,ca=Math.max(0,W-ba),aa=Math.min(v.current,` + "\n" +
+			`lO(Y,ca));b?Y.scrollTo({top:W,behavior:"smooth"}):Y.scrollTo({top:W,behavior:"instant"});W=lO(Y,ca);v.current=W;x.current=ca;A.current=ba;}},[b]);` +
+			`var W=()=>{var ba=r.current;if(ba){var ca=ba.clientHeight,aa=Math.max(0,ba.scrollHeight-ca),fa=lO(ba,aa),ka=aa-fa<=a,ja=aa<x.current&&fa>=aa-1,ma=fa-v.current,va=$1b(ba),la=!1;` +
+			`if(ma<0&&u.current&&!ja&&!va){var ha=ba.clientWidth;la=ha!==y.current;y.current=ha;ha=ca>A.current;if(la=la||` + "\n" +
+			`ha||aa<x.current)(ha=iO())&&ha.y?(la=ha.target,la=la instanceof Node&&!X1b(ba,la)?ha.source==="key"&&la.contains(ba):!0):la=!1,la=!la}` +
+			`ha=aa-x.current;ha=va||ma>0&&ha>0&&ma<=ha+1||ma<0&&ha<0&&ma>=ha-1;var da=u.current;C.current===null||ma===0||ja||ha||(C.current=null);` +
+			`ma<0&&!ja&&!la&&!va?(u.current=!1,mO.delete(ba)):ma>0&&ka&&!K.current&&!ha&&(u.current=!0);` +
+			`da!==u.current&&(N(),I.current?.(u.current));!la||ka||K.current||(Q(!0),fa=lO(ba,aa));T(fa);U(fa);v.current=fa;x.current=aa;A.current=ca}};};`,
+	)
+	patched242 := string(patchOfficialMainJS(sample242))
+	for _, want := range []string{
+		`behavior:"instant"});if(!b){Math.abs(Y.scrollTop-ca)>1&&(Y.scrollTop=ca);`,
+		`requestAnimationFrame(()=>{if(Y.isConnected&&u.current&&!K.current)`,
+		`W=Math.max(0,Math.min(ca,Y.scrollTop));v.current=W;x.current=ca;A.current=ba;`,
+		`(ha=iO())&&ha.y&&!((la=mO.get(ba))&&ha.at<=la.markedAt&&performance.now()-la.markedAt<=500)?(la=ha.target,la=la instanceof Node&&!X1b(ba,la)?ha.source==="key"&&la.contains(ba):!0):la=!1,la=!la`,
+		`ma<-0.5&&!ja&&!la&&!va?(u.current=!1,mO.delete(ba)):ma>0&&ka&&!K.current&&!ha&&(u.current=!0)`,
+		`;if(!(u.current&&!ja&&!la&&!va&&ma<0&&ma>=-0.5))v.current=fa;x.current=aa;A.current=ca`,
+	} {
+		if !strings.Contains(patched242, want) {
+			t.Fatalf("patched 2.42.x main.js missing expected fragment %q\ngot: %s", want, patched242)
+		}
+	}
+	if strings.Contains(patched242, `if(la=la||`) {
+		t.Fatalf("2.42.x input guard should apply to all backward scroll events, not only shrink/resize")
+	}
+}
+
+func TestDiscovererHTTPFallbackAndSchemeSwitch(t *testing.T) {
+	const tok = "tok-http-242"
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	httpUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html><head><script>window.__APP_CONFIG__={"csrfToken":""};</script></head><body>ok-http</body></html>`))
+		case "/exa.language_server_pb.LanguageServerService/GetStatus":
+			if r.Header.Get("x-codeium-csrf-token") != tok {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		case "/connect-websocket":
+			if r.Header.Get("x-codeium-csrf-token") != tok {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			c, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			if mt, msg, err := c.ReadMessage(); err == nil {
+				_ = c.WriteMessage(mt, msg)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer httpUp.Close()
+
+	pu, _ := url.Parse(httpUp.URL)
+	httpPort, _ := strconv.Atoi(pu.Port())
+
+	daemonDir := t.TempDir()
+	daemonFile := filepath.Join(daemonDir, fmt.Sprintf("hub_%d.json", httpPort))
+	if err := os.WriteFile(daemonFile, []byte(fmt.Sprintf(`{"pid":42,"httpsPort":0,"httpPort":%d,"lsVersion":"2.42.0","csrfToken":%q}`, httpPort, tok)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var changes atomic.Int64
+	disc := NewDiscoverer(func(*Upstream) { changes.Add(1) })
+	disc.daemonDirs = []string{daemonDir}
+	up := disc.Scan()
+	if up == nil || up.Scheme != "http" || up.Port != httpPort || up.BaseURL() != fmt.Sprintf("http://127.0.0.1:%d", httpPort) || up.wsScheme() != "ws" {
+		t.Fatalf("expected HTTP upstream fallback, got %+v", up)
+	}
+
+	// Verify scheme change on the same port triggers onChange (preventing stale HTTPS/HTTP cache)
+	before := changes.Load()
+	disc.setCurrent(&Upstream{PID: 42, Port: httpPort, Scheme: "https", CSRFToken: tok})
+	if changes.Load() != before+1 {
+		t.Fatalf("expected onChange on scheme switch for same port")
+	}
+	disc.setCurrent(up)
+
+	// Verify proxy serves HTML, RPC, and ws:// WebSocket against HTTP-only upstream
+	proxy := NewProxy(disc, NewI18nProvider(t.TempDir(), "", "off"))
+	idxRec := httptest.NewRecorder()
+	proxy.ServeHTTP(idxRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:58900/", nil))
+	if idxRec.Code != http.StatusOK || !strings.Contains(idxRec.Body.String(), "ok-http") || !strings.Contains(idxRec.Body.String(), `"csrfToken":"`+tok+`"`) {
+		t.Fatalf("unexpected HTTP upstream index response: code=%d body=%s", idxRec.Code, idxRec.Body.String())
+	}
+
+	gwSrv := httptest.NewServer(proxy)
+	defer gwSrv.Close()
+
+	rpcResp, err := http.Post(gwSrv.URL+"/exa.language_server_pb.LanguageServerService/GetStatus", "application/json", strings.NewReader("{}"))
+	if err != nil || rpcResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected proxied HTTP RPC 200, err=%v resp=%v", err, rpcResp)
+	}
+	_ = rpcResp.Body.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(gwSrv.URL, "http") + "/connect-websocket"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Origin": {gwSrv.URL}})
+	if err != nil {
+		t.Fatalf("gateway ws dial to HTTP upstream failed: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("ping-http-242")); err != nil {
+		t.Fatalf("ws write failed: %v", err)
+	}
+	if _, got, err := conn.ReadMessage(); err != nil || string(got) != "ping-http-242" {
+		t.Fatalf("expected ws echo ping-http-242, got %q err=%v", string(got), err)
+	}
+
+	// Verify HTTPS is preferred when both httpsPort and httpPort are valid
+	tlsUp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`<script>window.__APP_CONFIG__={};</script>`))
+		case "/exa.language_server_pb.LanguageServerService/GetStatus":
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer tlsUp.Close()
+	tu, _ := url.Parse(tlsUp.URL)
+	tlsPort, _ := strconv.Atoi(tu.Port())
+	if err := os.WriteFile(daemonFile, []byte(fmt.Sprintf(`{"pid":42,"httpsPort":%d,"httpPort":%d,"lsVersion":"2.38.0","csrfToken":%q}`, tlsPort, httpPort, tok)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := disc.Scan(); got == nil || got.Scheme != "https" || got.Port != tlsPort {
+		t.Fatalf("expected HTTPS preferred when both ports valid, got %+v", got)
+	}
 }
