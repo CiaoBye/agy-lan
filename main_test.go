@@ -278,7 +278,6 @@ func TestTransformOfficialHTML(t *testing.T) {
 		`html.agy-ios-pwa #root, html.agy-ios-pwa #root .h-\[100dvh\]`,
 		`:is(.p-2, .pb-4, .pb-6):has([data-testid="agent-input-box"][style*="safe-area-inset-bottom"])`,
 		`max(12px, calc(env(safe-area-inset-bottom) - 6px))`,
-		`[data-testid="autoscroll-viewport"] { overscroll-behavior-y: contain; }`,
 		`[data-sidebar-row-id] { touch-action: pan-y; }`,
 		`document.removeEventListener("touchmove",onMove,true)`,
 		`[data-sidebar-row-id]`,
@@ -288,6 +287,9 @@ func TestTransformOfficialHTML(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("transformed HTML missing PWA/iOS adaptation fragment %q", want)
 		}
+	}
+	if strings.Contains(out, "overscroll-behavior-y: contain") {
+		t.Fatal("must not override official overscroll-y-none on autoscroll-viewport")
 	}
 	if strings.Contains(out, "@media (display-mode: standalone)") {
 		t.Fatal("iOS PWA CSS must not rely on @media (display-mode: standalone) which fails for apple-mobile-web-app-capable web clips")
@@ -452,6 +454,9 @@ func TestUpdaterCheckVerifyAndReplace(t *testing.T) {
 }
 
 func TestUsageMonitorHostI18nAutoAndHotReload(t *testing.T) {
+	t.Setenv("ANTIGRAVITY_GEMINI_DIR", t.TempDir())
+	t.Setenv("AGY_LAN_USAGE_MONITOR_DIR", "")
+	t.Setenv("USAGE_MONITOR_DATA_DIR", "")
 	umDir := t.TempDir()
 	codexDir := t.TempDir()
 
@@ -618,20 +623,18 @@ func TestPatchOfficialMainJS(t *testing.T) {
 	patched := string(patchOfficialMainJS(sample))
 	for _, want := range []string{
 		`if(Hb.type==="row")return Jr(Hb);`,
+		`var _p0=Math.min(v.current,Z.scrollTop),_t0=performance.now();`,
 		`behavior:"instant"});if(!b){Math.abs(Z.scrollTop-X)>1&&(Z.scrollTop=X);`,
-		`requestAnimationFrame(()=>{if(Z.isConnected&&t.current&&!K.current)`,
+		`(Math.abs(Z.scrollTop-X)>1||(_p0<=1&&X>1))&&typeof requestAnimationFrame==="function"&&requestAnimationFrame(()=>{if(Z.isConnected&&t.current&&!K.current)`,
 		`V=Math.max(0,Math.min(X,Z.scrollTop));v.current=V;u.current=X;`,
 		`var U=Math.max(0,X.scrollHeight-X.clientHeight),Y=Math.max(0,Math.min(U,X.scrollTop)),`,
-		`(fa=dN())&&fa.y&&!((ha=gN.get(X))&&fa.at<=ha.markedAt&&performance.now()-ha.markedAt<=500)?(ha=fa.target,ha=ha instanceof Node&&!lYb(X,ha)?fa.source==="key"&&ha.contains(X):!0):ha=!1,ha=!ha`,
-		`ca<-0.5&&!ba&&!ha&&!da?(t.current=!1,gN.delete(X)):ca>0&&aa&&!K.current&&!fa&&(t.current=!0)`,
+		`if(ha=fa||U<u.current)`,
+		`ca<-0.5&&!ba&&!ha&&!da?(t.current=!1,gN.delete(X)):ca>0&&aa&&!K.current&&(!fa||(!da&&!!(dN()?.y)))&&(t.current=!0)`,
 		`if(!(t.current&&!ba&&!ha&&!da&&ca<0&&ca>=-0.5))v.current=Y;`,
 	} {
 		if !strings.Contains(patched, want) {
 			t.Fatalf("patched main.js missing expected fragment %q\ngot: %s", want, patched)
 		}
-	}
-	if strings.Contains(patched, `if(ha=fa||U<u.current)`) {
-		t.Fatalf("input guard should apply to all backward scroll events, not only shrink/resize")
 	}
 	if strings.Contains(patched, `if(!na&&Hb.type==="row")`) {
 		t.Fatalf("sidebar row touch gate should be removed")
@@ -655,23 +658,21 @@ func TestPatchOfficialMainJS(t *testing.T) {
 	)
 	patched241 := string(patchOfficialMainJS(sample241))
 	for _, want := range []string{
+		`var _p0=Math.min(v.current,Y.scrollTop),_t0=performance.now();`,
 		`behavior:"instant"});if(!b){Math.abs(Y.scrollTop-X)>1&&(Y.scrollTop=X);`,
-		`requestAnimationFrame(()=>{if(Y.isConnected&&u.current&&!L.current)`,
+		`(Math.abs(Y.scrollTop-X)>1||(_p0<=1&&X>1))&&typeof requestAnimationFrame==="function"&&requestAnimationFrame(()=>{if(Y.isConnected&&u.current&&!L.current)`,
 		`U=Math.max(0,Math.min(X,Y.scrollTop));v.current=U;x.current=X;`,
 		`var ba=Math.max(0,X.scrollHeight-X.clientHeight),W=Math.max(0,Math.min(ba,X.scrollTop)),`,
-		`(la=EM())&&la.y&&!((na=HM.get(X))&&la.at<=na.markedAt&&performance.now()-na.markedAt<=500)?(na=la.target,na=na instanceof Node&&!JZb(X,na)?la.source==="key"&&na.contains(X):!0):na=!1,na=!na`,
-		`pa<-0.5&&!aa&&!na&&!ja?(u.current=!1,HM.delete(X)):pa>0&&ea&&!L.current&&!la&&(u.current=!0)`,
+		`if(na=la||ba<x.current)`,
+		`pa<-0.5&&!aa&&!na&&!ja?(u.current=!1,HM.delete(X)):pa>0&&ea&&!L.current&&(!la||(!ja&&!!(EM()?.y)))&&(u.current=!0)`,
 		`;if(!(u.current&&!aa&&!na&&!ja&&pa<0&&pa>=-0.5))v.current=W;x.current=ba`,
 	} {
 		if !strings.Contains(patched241, want) {
 			t.Fatalf("patched 2.41.x main.js missing expected fragment %q\ngot: %s", want, patched241)
 		}
 	}
-	if strings.Contains(patched241, `if(na=la||ba<x.current)`) {
-		t.Fatalf("2.41.x input guard should apply to all backward scroll events, not only shrink/resize")
-	}
 
-	// Representative 2.42.x nO hook shape with lO(el,max) clamp helper + clientHeight growth guard
+	// Representative 2.42.x nO hook shape with lO(el,max) clamp helper + clientHeight growth guard + scroll listener
 	sample242 := []byte(
 		`var nO=({threshold:a=25,smoothScroll:b=!1,scrollToBottomThreshold:h=100}={})=>{` +
 			`var Q=(0,H.useCallback)((V=!1)=>{var Y=r.current;if(Y){var W=Y.scrollHeight,ba=Y.clientHeight,ca=Math.max(0,W-ba),aa=Math.min(v.current,` + "\n" +
@@ -681,23 +682,25 @@ func TestPatchOfficialMainJS(t *testing.T) {
 			`ha||aa<x.current)(ha=iO())&&ha.y?(la=ha.target,la=la instanceof Node&&!X1b(ba,la)?ha.source==="key"&&la.contains(ba):!0):la=!1,la=!la}` +
 			`ha=aa-x.current;ha=va||ma>0&&ha>0&&ma<=ha+1||ma<0&&ha<0&&ma>=ha-1;var da=u.current;C.current===null||ma===0||ja||ha||(C.current=null);` +
 			`ma<0&&!ja&&!la&&!va?(u.current=!1,mO.delete(ba)):ma>0&&ka&&!K.current&&!ha&&(u.current=!0);` +
-			`da!==u.current&&(N(),I.current?.(u.current));!la||ka||K.current||(Q(!0),fa=lO(ba,aa));T(fa);U(fa);v.current=fa;x.current=aa;A.current=ca}};};`,
+			`da!==u.current&&(N(),I.current?.(u.current));!la||ka||K.current||(Q(!0),fa=lO(ba,aa));T(fa);U(fa);v.current=fa;x.current=aa;A.current=ca}};` +
+			`V.addEventListener("scroll",` + "\n" + `W,{passive:!0});return()=>{V.removeEventListener("scroll",W);Y()}};`,
 	)
 	patched242 := string(patchOfficialMainJS(sample242))
 	for _, want := range []string{
+		`var _p0=Math.min(v.current,Y.scrollTop),_t0=performance.now();`,
 		`behavior:"instant"});if(!b){Math.abs(Y.scrollTop-ca)>1&&(Y.scrollTop=ca);`,
-		`requestAnimationFrame(()=>{if(Y.isConnected&&u.current&&!K.current)`,
+		`(Math.abs(Y.scrollTop-ca)>1||(_p0<=1&&ca>1))&&typeof requestAnimationFrame==="function"&&requestAnimationFrame(()=>{if(Y.isConnected&&u.current&&!K.current)`,
 		`W=Math.max(0,Math.min(ca,Y.scrollTop));v.current=W;x.current=ca;A.current=ba;`,
-		`(ha=iO())&&ha.y&&!((la=mO.get(ba))&&ha.at<=la.markedAt&&performance.now()-la.markedAt<=500)?(la=ha.target,la=la instanceof Node&&!X1b(ba,la)?ha.source==="key"&&la.contains(ba):!0):la=!1,la=!la`,
-		`ma<-0.5&&!ja&&!la&&!va?(u.current=!1,mO.delete(ba)):ma>0&&ka&&!K.current&&!ha&&(u.current=!0)`,
+		`if(la=la||`,
+		`ma<-0.5&&!ja&&!la&&!va?(u.current=!1,mO.delete(ba)):ma>0&&ka&&!K.current&&(!ha||(!va&&!!(iO()?.y)))&&(u.current=!0)`,
 		`;if(!(u.current&&!ja&&!la&&!va&&ma<0&&ma>=-0.5))v.current=fa;x.current=aa;A.current=ca`,
+		`document.addEventListener("visibilitychange",_vis);window.addEventListener("pageshow",_vis);`,
+		`Math.abs(V.scrollTop-Math.max(0,V.scrollHeight-V.clientHeight))>2&&Q(!0)`,
+		`document.removeEventListener("visibilitychange",_vis);window.removeEventListener("pageshow",_vis);V.removeEventListener("scroll",W);Y()`,
 	} {
 		if !strings.Contains(patched242, want) {
 			t.Fatalf("patched 2.42.x main.js missing expected fragment %q\ngot: %s", want, patched242)
 		}
-	}
-	if strings.Contains(patched242, `if(la=la||`) {
-		t.Fatalf("2.42.x input guard should apply to all backward scroll events, not only shrink/resize")
 	}
 }
 

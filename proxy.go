@@ -70,6 +70,8 @@ var (
 	reAutoScrollInputGuard  = regexp.MustCompile(`if\(([A-Za-z_$][\w$]*)=[A-Za-z_$][\w$]*\|\|\s*(?:[A-Za-z_$][\w$]*\|\|\s*)*[A-Za-z_$][\w$]*<[A-Za-z_$][\w$]*\.current\)\(([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\(\)\)&&([A-Za-z_$][\w$]*)\.y\?\(([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.target,([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*) instanceof Node&&!([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)\?([A-Za-z_$][\w$]*)\.source==="key"&&([A-Za-z_$][\w$]*)\.contains\(([A-Za-z_$][\w$]*)\):!0\):([A-Za-z_$][\w$]*)=!1,([A-Za-z_$][\w$]*)=!([A-Za-z_$][\w$]*)`)
 	reAutoScrollToggle      = regexp.MustCompile(`([A-Za-z_$][\w$]*)<0&&!([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)\?\(([A-Za-z_$][\w$]*)\.current=!1,\s*([A-Za-z_$][\w$]*)\.delete\(([A-Za-z_$][\w$]*)\)\):([A-Za-z_$][\w$]*)>0&&([A-Za-z_$][\w$]*)&&!([A-Za-z_$][\w$]*)\.current&&!([A-Za-z_$][\w$]*)&&\(([A-Za-z_$][\w$]*)\.current=!0\)`)
 	reAutoScrollSnapClamp   = regexp.MustCompile(`([A-Za-z_$][\w$]*)\?[A-Za-z_$][\w$]*\.scrollTo\(\{top:\s*[A-Za-z_$][\w$]*,\s*behavior:"smooth"\}\):\s*[A-Za-z_$][\w$]*\.scrollTo\(\{top:\s*[A-Za-z_$][\w$]*,\s*behavior:"instant"\}\);([A-Za-z_$][\w$]*)=(?:([A-Za-z_$][\w$]*)\.scrollTop|[A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*),\s*([A-Za-z_$][\w$]*)\));([A-Za-z_$][\w$]*)\.current=([A-Za-z_$][\w$]*);([A-Za-z_$][\w$]*)\.current=([A-Za-z_$][\w$]*);`)
+	reAutoScrollSnapFn      = regexp.MustCompile(`([A-Za-z_$][\w$]*)=(?:\(0,\s*[A-Za-z_$][\w$]*\.useCallback\)\()?\((?:[A-Za-z_$][\w$]*=!1)?\)=>\{`)
+	reAutoScrollListener    = regexp.MustCompile(`([A-Za-z_$][\w$]*)\.addEventListener\("scroll",\s*([A-Za-z_$][\w$]*),\s*\{passive:!0\}\);return\(\)=>\{([A-Za-z_$][\w$]*)\.removeEventListener\("scroll",\s*([A-Za-z_$][\w$]*)\);([A-Za-z_$][\w$]*)\(\)\}`)
 	staticCachePath        = map[string]bool{"/main.js": true, "/jetbox.css": true, "/compiled_tailwind.css": true, "/prism_bundle.js": true, "/diff_worker.js": true, "/audio_processor.js": true, "/icon.png": true}
 	muxBufPool             = sync.Pool{New: func() any { return make([]byte, 32*1024) }}
 )
@@ -388,7 +390,7 @@ func findTagEnd(s string, start int) int {
 const (
 	htmlInjectHead = `    <link rel="icon" type="image/svg+xml" href="/__agy_lan/favicon.svg" sizes="any" /><link rel="icon" type="image/png" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" /><link rel="apple-touch-icon" sizes="180x180" href="/__agy_lan/apple-touch-icon.png" /><meta name="apple-mobile-web-app-capable" content="yes" /><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" /><meta name="apple-mobile-web-app-title" content="Antigravity" />` + "\n" +
 		`    <script>` + injectedBootstrapJS + `</script>` + "\n" +
-		`    <style>html, body { touch-action: manipulation; } [data-testid="autoscroll-viewport"] { overscroll-behavior-y: contain; } [data-sidebar-row-id] { touch-action: pan-y; } html.agy-ios-pwa, html.agy-ios-pwa body { height: 100% !important; height: 100lvh !important; min-height: 100lvh !important; background-color: var(--background, transparent); } html.agy-ios-pwa #root, html.agy-ios-pwa #root .h-\[100dvh\] { height: 100% !important; min-height: 100% !important; } html.agy-ios-pwa :is(.p-2, .pb-4, .pb-6):has([data-testid="agent-input-box"][style*="safe-area-inset-bottom"]) { padding-bottom: 0 !important; } html.agy-ios-pwa [data-testid="agent-input-box"][style*="safe-area-inset-bottom"] { padding-bottom: max(12px, calc(env(safe-area-inset-bottom) - 6px)) !important; }</style>` + "\n" +
+		`    <style>html, body { touch-action: manipulation; } [data-sidebar-row-id] { touch-action: pan-y; } html.agy-ios-pwa, html.agy-ios-pwa body { height: 100% !important; height: 100lvh !important; min-height: 100lvh !important; background-color: var(--background, transparent); } html.agy-ios-pwa #root, html.agy-ios-pwa #root .h-\[100dvh\] { height: 100% !important; min-height: 100% !important; } html.agy-ios-pwa :is(.p-2, .pb-4, .pb-6):has([data-testid="agent-input-box"][style*="safe-area-inset-bottom"]) { padding-bottom: 0 !important; } html.agy-ios-pwa [data-testid="agent-input-box"][style*="safe-area-inset-bottom"] { padding-bottom: max(12px, calc(env(safe-area-inset-bottom) - 6px)) !important; }</style>` + "\n" +
 		`    <script src="/__agy_lan/codex-i18n.js?v=`
 	htmlInjectTail = `" defer></script>` + "\n"
 )
@@ -735,9 +737,9 @@ func patchOfficialMainJS(raw []byte) []byte {
 		winEnd := min(len(raw), anchor+5000)
 		win := append([]byte(nil), raw[anchor:winEnd]...)
 		changed := false
-		// Capture follow/disable refs and mark-map from toggle plus input/contains helpers first,
-		// so both the scroll handler guard and instant-scroll fallback share exact minified names.
-		var tVar, kVar, hmVar, inputFn, containsFn string
+		// Capture follow/disable refs, mark-map, and input/contains helpers from official hook
+		// without broadening the official shrink/resize input guard onto normal upward scrolling.
+		var tVar, kVar, hmVar, inputFn, containsFn, snapFn string
 		if m := reAutoScrollToggle.FindSubmatchIndex(win); m != nil {
 			tVar = string(win[m[10]:m[11]])
 			hmVar = string(win[m[12]:m[13]])
@@ -756,6 +758,11 @@ func patchOfficialMainJS(raw []byte) []byte {
 			}
 		}
 		if m := reAutoScrollSnapClamp.FindSubmatchIndex(win); m != nil {
+			if fnMatches := reAutoScrollSnapFn.FindAllSubmatchIndex(win[max(0, m[0]-260):m[0]], -1); len(fnMatches) > 0 {
+				last := fnMatches[len(fnMatches)-1]
+				base := max(0, m[0]-260)
+				snapFn = string(win[base+last[2] : base+last[3]])
+			}
 			smoothVar, vVar, prevVar, vVar2, uVar, maxVar := win[m[2]:m[3]], win[m[4]:m[5]], win[m[12]:m[13]], win[m[14]:m[15]], win[m[16]:m[17]], win[m[18]:m[19]]
 			var zVar []byte
 			clampedOK := true
@@ -768,14 +775,15 @@ func patchOfficialMainJS(raw []byte) []byte {
 			if bytes.Equal(vVar, vVar2) && len(zVar) > 0 && clampedOK {
 				prefixEnd := bytes.Index(win[m[0]:m[1]], []byte(`behavior:"instant"});`)) + len(`behavior:"instant"});`)
 				prefix := win[m[0] : m[0]+prefixEnd]
-				fallback := ""
+				preSnap, fallback := "", ""
 				if tVar != "" && kVar != "" && inputFn != "" && containsFn != "" && hmVar != "" {
-					fallback = fmt.Sprintf(`if(!%s){Math.abs(%s.scrollTop-%s)>1&&(%s.scrollTop=%s);Math.abs(%s.scrollTop-%s)>1&&typeof requestAnimationFrame==="function"&&requestAnimationFrame(()=>{if(%s.isConnected&&%s.current&&!%s.current){var _e=%s(),_h=%s.get(%s);if(!(_e&&_e.y&&(!_h||_e.at>_h.markedAt)&&(_e.target instanceof Node&&!%s(%s,_e.target)?_e.source==="key"&&_e.target.contains(%s):!0))){var _m=Math.max(0,%s.scrollHeight-%s.clientHeight),_p=Math.min(%s.current,%s.scrollTop);%s.scrollTo({top:%s.scrollHeight,behavior:"instant"});Math.abs(%s.scrollTop-_m)>1&&(%s.scrollTop=_m);var _n=Math.max(0,Math.min(_m,%s.scrollTop));%s.current=_n;%s.current=_m;_m>_p+.5&&%s.set(%s,{minTop:_p,targetTop:_n!==_p?_n:_m,smooth:!1,markedAt:performance.now()})}}})}`,
-						smoothVar, zVar, maxVar, zVar, maxVar, zVar, maxVar,
-						zVar, tVar, kVar, inputFn, hmVar, zVar, containsFn, zVar, zVar,
-						zVar, zVar, prevVar, zVar, zVar, zVar, zVar, zVar, zVar, prevVar, uVar, hmVar, zVar)
+					preSnap = fmt.Sprintf(`var _p0=Math.min(%s.current,%s.scrollTop),_t0=performance.now();`, prevVar, zVar)
+					fallback = fmt.Sprintf(`if(!%s){Math.abs(%s.scrollTop-%s)>1&&(%s.scrollTop=%s);(Math.abs(%s.scrollTop-%s)>1||(_p0<=1&&%s>1))&&typeof requestAnimationFrame==="function"&&requestAnimationFrame(()=>{if(%s.isConnected&&%s.current&&!%s.current){var _e=%s();if(!(_e&&_e.y&&_e.at>_t0&&(_e.target instanceof Node&&!%s(%s,_e.target)?_e.source==="key"&&_e.target.contains(%s):!0))){var _m=Math.max(0,%s.scrollHeight-%s.clientHeight);if(Math.abs(%s.scrollTop-_m)>1){var _p=Math.min(%s.current,%s.scrollTop);%s.scrollTo({top:%s.scrollHeight,behavior:"instant"});Math.abs(%s.scrollTop-_m)>1&&(%s.scrollTop=_m);var _n=Math.max(0,Math.min(_m,%s.scrollTop));%s.current=_n;%s.current=_m;_m>_p+.5&&%s.set(%s,{minTop:_p,targetTop:_n!==_p?_n:_m,smooth:!1,markedAt:performance.now()})}}}})}`,
+						smoothVar, zVar, maxVar, zVar, maxVar, zVar, maxVar, maxVar,
+						zVar, tVar, kVar, inputFn, containsFn, zVar, zVar,
+						zVar, zVar, zVar, prevVar, zVar, zVar, zVar, zVar, zVar, zVar, prevVar, uVar, hmVar, zVar)
 				}
-				rep := fmt.Sprintf(`%s%s%s=Math.max(0,Math.min(%s,%s.scrollTop));%s.current=%s;%s.current=%s;`, prefix, fallback, vVar, maxVar, zVar, prevVar, vVar, uVar, maxVar)
+				rep := fmt.Sprintf(`%s%s%s%s=Math.max(0,Math.min(%s,%s.scrollTop));%s.current=%s;%s.current=%s;`, preSnap, prefix, fallback, vVar, maxVar, zVar, prevVar, vVar, uVar, maxVar)
 				win = replaceSlice(win, m[0], m[1], []byte(rep))
 				changed = true
 			}
@@ -795,27 +803,20 @@ func patchOfficialMainJS(raw []byte) []byte {
 				yVar = append([]byte(nil), topVar...)
 			}
 		}
-		// Require a real vertical user gesture targeting the viewport (and newer than the latest
-		// programmatic jump) on ALL backward scroll events while following, not only on shrink/resize.
-		// Without this, iOS WebKit stale compositor scroll events or subpixel rounding kill auto-scroll
-		// during initial conversation load and strand the user near the top.
-		if gm := reAutoScrollInputGuard.FindSubmatchIndex(win); gm != nil && inputFn != "" && containsFn != "" && hmVar != "" {
-			naVar, laVar, xVar := win[gm[2]:gm[3]], win[gm[4]:gm[5]], win[gm[20]:gm[21]]
-			guardRep := fmt.Sprintf(`(%s=%s())&&%s.y&&!((%s=%s.get(%s))&&%s.at<=%s.markedAt&&performance.now()-%s.markedAt<=500)?(%s=%s.target,%s=%s instanceof Node&&!%s(%s,%s)?%s.source==="key"&&%s.contains(%s):!0):%s=!1,%s=!%s`,
-				laVar, inputFn, laVar, naVar, hmVar, xVar, laVar, naVar, naVar, naVar, laVar, naVar, naVar, containsFn, xVar, naVar, laVar, naVar, xVar, naVar, naVar, naVar)
-			win = replaceSlice(win, gm[0], gm[1], []byte(guardRep))
-			changed = true
-		}
 		if m := reAutoScrollToggle.FindSubmatchIndex(win); m != nil {
-			ca, ba, ha, da, tVar, gN, xVar, ca2, aa, kVar, fa, tVar2 := win[m[2]:m[3]], win[m[4]:m[5]], win[m[6]:m[7]], win[m[8]:m[9]], win[m[10]:m[11]], win[m[12]:m[13]], win[m[14]:m[15]], win[m[16]:m[17]], win[m[18]:m[19]], win[m[20]:m[21]], win[m[22]:m[23]], win[m[24]:m[25]]
-			if bytes.Equal(ca, ca2) && bytes.Equal(tVar, tVar2) {
+			ca, ba, ha, da, tVarB, gN, xVar, ca2, aa, kVarB, fa, tVar2 := win[m[2]:m[3]], win[m[4]:m[5]], win[m[6]:m[7]], win[m[8]:m[9]], win[m[10]:m[11]], win[m[12]:m[13]], win[m[14]:m[15]], win[m[16]:m[17]], win[m[18]:m[19]], win[m[20]:m[21]], win[m[22]:m[23]], win[m[24]:m[25]]
+			if bytes.Equal(ca, ca2) && bytes.Equal(tVarB, tVar2) {
 				caCopy := append([]byte(nil), ca...)
 				baCopy := append([]byte(nil), ba...)
 				haCopy := append([]byte(nil), ha...)
 				daCopy := append([]byte(nil), da...)
-				tCopy := append([]byte(nil), tVar...)
-				rep := fmt.Sprintf(`%s<-0.5&&!%s&&!%s&&!%s?(%s.current=!1,%s.delete(%s)):%s>0&&%s&&!%s.current&&!%s&&(%s.current=!0)`,
-					ca, ba, ha, da, tVar, gN, xVar, ca, aa, kVar, fa, tVar)
+				tCopy := append([]byte(nil), tVarB...)
+				reengageCond := fmt.Sprintf(`!%s`, fa)
+				if inputFn != "" {
+					reengageCond = fmt.Sprintf(`(!%s||(!%s&&!!(%s()?.y)))`, fa, da, inputFn)
+				}
+				rep := fmt.Sprintf(`%s<-0.5&&!%s&&!%s&&!%s?(%s.current=!1,%s.delete(%s)):%s>0&&%s&&!%s.current&&%s&&(%s.current=!0)`,
+					ca, ba, ha, da, tVarB, gN, xVar, ca, aa, kVarB, reengageCond, tVarB)
 				toggleEnd := m[0] + len(rep)
 				win = replaceSlice(win, m[0], m[1], []byte(rep))
 				changed = true
@@ -827,6 +828,17 @@ func patchOfficialMainJS(raw []byte) []byte {
 							sep, tCopy, baCopy, haCopy, daCopy, caCopy, caCopy, vVar, yVar)
 						win = replaceSlice(win, toggleEnd+pm[0], toggleEnd+pm[1], []byte(prevRep))
 					}
+				}
+			}
+		}
+		if snapFn != "" && tVar != "" && kVar != "" && inputFn != "" && containsFn != "" {
+			if lm := reAutoScrollListener.FindSubmatchIndex(win); lm != nil {
+				el1, fn1, el2, fn2, cleanupFn := win[lm[2]:lm[3]], win[lm[4]:lm[5]], win[lm[6]:lm[7]], win[lm[8]:lm[9]], win[lm[10]:lm[11]]
+				if bytes.Equal(el1, el2) && bytes.Equal(fn1, fn2) {
+					visRep := fmt.Sprintf(`%s.addEventListener("scroll",%s,{passive:!0});var _vtm=0,_vis=()=>{if(document.visibilityState!=="hidden"&&%s.current&&!%s.current){clearTimeout(_vtm);var _vt=performance.now(),_run=n=>{if(!%s.isConnected||!%s.current||%s.current)return;var _e=%s();if(_e&&_e.y&&_e.at>_vt&&(_e.target instanceof Node&&!%s(%s,_e.target)?_e.source==="key"&&_e.target.contains(%s):!0))return;Math.abs(%s.scrollTop-Math.max(0,%s.scrollHeight-%s.clientHeight))>2&&%s(!0);if(n>0)_vtm=setTimeout(()=>_run(n-1),180)};_run(2)}};document.addEventListener("visibilitychange",_vis);window.addEventListener("pageshow",_vis);return()=>{clearTimeout(_vtm);document.removeEventListener("visibilitychange",_vis);window.removeEventListener("pageshow",_vis);%s.removeEventListener("scroll",%s);%s()}`,
+						el1, fn1, tVar, kVar, el1, tVar, kVar, inputFn, containsFn, el1, el1, el1, el1, el1, snapFn, el2, fn2, cleanupFn)
+					win = replaceSlice(win, lm[0], lm[1], []byte(visRep))
+					changed = true
 				}
 			}
 		}
